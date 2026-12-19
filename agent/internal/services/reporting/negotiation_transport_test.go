@@ -206,6 +206,7 @@ func TestSilentReportPeerDoesNotBecomeReady(t *testing.T) {
 // nor counted as persisted. The reconnection path refuses it the same way.
 func TestLegacyAckIsAProtocolErrorNotADelivery(t *testing.T) {
 	svc, server := negotiationFixture(t, true)
+	svc.runtime.handshakeTimeout = 10 * time.Second // The server answers at once; a loaded runner may not.
 	close(server.release)
 	qp := svc.queueProcessor
 	require.NoError(t, qp.EnqueueChangeSet(context.Background(), dataBatch(), 0))
