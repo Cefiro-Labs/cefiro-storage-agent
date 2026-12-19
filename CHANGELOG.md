@@ -6,7 +6,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
-## [1.0.0] - 2026-12-18
+## [1.0.0] - 2026-12-19
 
 The first release of Cefiro Storage Agent. It replaces the releases published as Cefiro Agent before the rename. The image, the chart, the namespace and the credentials Secret have new names, so install it as a new agent instead of upgrading an old one.
 
