@@ -23,11 +23,10 @@ var (
 	// suffix: an earlier attempt injected the raw gitSHA here and the UI ended up
 	// displaying a 40-character hash as the "version".
 	//
-	// CI generates <product-major>.<run_number>.<build-attempt>; agent/Dockerfile
-	// injects it with -X main.AppVersion. Local Docker builds default to the root
-	// VERSION file. This default is deliberately NOT that number: a binary
-	// built without the injection must not claim to be a release, so a plain
-	// `go build` reports 0.0.0-dev.
+	// agent/Dockerfile injects the number in agent/VERSION with -X main.AppVersion.
+	// This default is deliberately NOT that number: a binary built without the
+	// injection must not claim to be a release, so a plain `go build` reports
+	// 0.0.0-dev.
 	AppVersion = "0.0.0-dev"
 	// CephLibRelease is the Ceph release of the librados this binary is linked
 	// against ("20.2.4"), injected by agent/Dockerfile from the actually

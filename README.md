@@ -13,7 +13,7 @@ Cefiro Storage Agent runs inside your Kubernetes cluster, discovers Rook/Ceph an
 - `deploy/helm/cefiro-storage-agent/` — Helm chart for installing and configuring the agent in a Kubernetes cluster.
 - `deploy/helm/cefiro-storage-common/` — Shared library chart vendored by `cefiro-storage-agent`.
 - `Dockerfile` — Multi-stage build with pinned Ceph (`librados` / `librbd`) runtime and native test stage.
-- `VERSION` — Upstream release baseline version.
+- `agent/VERSION` — Number of the agent's releases, which the image, the chart and the running agent carry.
 
 ## Security and auditability
 
@@ -42,7 +42,7 @@ kubectl -n cefiro-storage-agent create secret generic cefiro-storage-agent-crede
 ```
 
 Published charts include `cefiro-storage-common` and pin immutable images. For Cefiro
-Cloud, use the chart version from the console or the release notes.
+Cloud, use the number of the [latest release](https://github.com/Cefiro-Labs/cefiro-storage-agent/releases/latest), without the `v`.
 
 ```bash
 helm upgrade --install cefiro-storage-agent \

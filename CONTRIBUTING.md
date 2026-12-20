@@ -8,7 +8,7 @@ Thank you for your interest in auditing and improving **Cefiro Storage Agent**.
 
 ## Issues & Security Reports
 
-- **Bugs and feature requests:** Please open a GitHub issue with the agent version (`VERSION` / image tag), Kubernetes version, Rook/Ceph version, and redacted logs or `helm template` output.
+- **Bugs and feature requests:** Please open a GitHub issue with the agent version (`agent/VERSION` / image tag), Kubernetes version, Rook/Ceph version, and redacted logs or `helm template` output.
 - **Security vulnerabilities:** Please follow [SECURITY.md](SECURITY.md) instead of opening a public issue.
 
 ## Pull Requests

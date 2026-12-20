@@ -133,7 +133,6 @@ RUN cd /app/agent && go mod download \
 # Copiar el resto del código
 COPY protocol ./protocol
 COPY agent ./agent
-COPY VERSION ./VERSION
 
 FROM builder AS test
 RUN mkdir -p /home/ci \
@@ -153,8 +152,7 @@ ARG APP_VERSION
 
 # Build dentro del módulo agent usando el workspace de Go (siempre con Ceph y CGO)
 WORKDIR /app/agent
-# CI supplies <product-major>.<run_number>.<build-attempt> for each image.
-# Local builds without APP_VERSION fall back to the root product VERSION.
+# CI supplies agent/VERSION. Local builds without APP_VERSION read the same file.
 # Reject missing or malformed versions instead of shipping an unidentified agent.
 #
 # CEPH_LIB_RELEASE se mide del paquete librados-dev realmente instalado arriba
@@ -167,7 +165,7 @@ WORKDIR /app/agent
 # puede juzgar y el fallo vuelve a ser silencioso.
 RUN --mount=type=cache,target=/root/.cache/go-build \
     set -eu; \
-    APP_VERSION="${APP_VERSION:-$(cat /app/VERSION 2>/dev/null | tr -d '[:space:]')}"; \
+    APP_VERSION="${APP_VERSION:-$(cat /app/agent/VERSION 2>/dev/null | tr -d '[:space:]')}"; \
     printf '%s\n' "${APP_VERSION}" | grep -Eq '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$' \
       || { echo "ERROR: APP_VERSION must be a plain SemVer." >&2; exit 1; }; \
     CEPH_LIB_RELEASE="$(dpkg-query -W -f='${Version}' librados-dev | sed 's/[-+~].*//')"; \

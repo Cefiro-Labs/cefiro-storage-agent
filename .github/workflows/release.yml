@@ -55,9 +55,9 @@ jobs:
           from pathlib import Path
 
           ver = os.environ["RELEASE_VERSION"]
-          repo_ver = Path("VERSION").read_text(encoding="utf-8").strip()
+          repo_ver = Path("agent/VERSION").read_text(encoding="utf-8").strip()
           if repo_ver != ver:
-              sys.exit(f"VERSION ({repo_ver}) does not match release tag version ({ver})")
+              sys.exit(f"agent/VERSION ({repo_ver}) does not match release tag version ({ver})")
 
           text = Path("CHANGELOG.md").read_text(encoding="utf-8")
           m = re.search(rf"^## \[{re.escape(ver)}\]\s*-\s*\d{{4}}-\d{{2}}-\d{{2}}\s*$", text, re.M)
@@ -127,7 +127,7 @@ jobs:
 
           \`\`\`bash
           cosign verify \\
-            --certificate-identity "\${CEFIRO_SIGNING_WORKFLOW:?set the approved workflow URL}@refs/tags/${RELEASE_TAG}" \\
+            --certificate-identity "\${CEFIRO_SIGNING_WORKFLOW:?set the approved workflow URL}@refs/tags/agent-${RELEASE_TAG}" \\
             --certificate-oidc-issuer https://token.actions.githubusercontent.com \\
             ghcr.io/cefiro-labs/cefiro-storage-agent:${RELEASE_TAG}@${IMAGE_DIGEST}
           \`\`\`
@@ -141,7 +141,7 @@ jobs:
           set -euo pipefail
           notes="$RUNNER_TEMP/release-notes.md"
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
-            gh release edit "$RELEASE_TAG" --title "Cefiro Storage Agent ${RELEASE_TAG}" --notes-file "$notes" --latest
+            gh release edit "$RELEASE_TAG" --title "Cefiro Storage Agent ${RELEASE_TAG#v}" --notes-file "$notes" --latest
           else
-            gh release create "$RELEASE_TAG" --title "Cefiro Storage Agent ${RELEASE_TAG}" --notes-file "$notes" --latest --verify-tag
+            gh release create "$RELEASE_TAG" --title "Cefiro Storage Agent ${RELEASE_TAG#v}" --notes-file "$notes" --latest --verify-tag
           fi

@@ -1,15 +1,12 @@
 Cefiro Storage agent chart
 
 Images are selected only by `image.tag`. Source charts default to `latest` with
-`Always` (development). Published charts pin an immutable tag with `IfNotPresent`:
-`build-<run>-<attempt>` from main, `v<VERSION>` from release tags, so a pod
-restart never changes the agent version. Main-channel build images are kept for
-180 days (the newest 20 always); use release charts for long-lived installs. Legacy `image.digest` values are
+`Always` (development). Published charts pin the immutable tag of
+their release with `IfNotPresent`, so a pod restart never changes the agent version. Legacy `image.digest` values are
 accepted during upgrades but ignored, including with `--reuse-values`.
 
-Release tags publish stable chart versions `<product-major>.<run_number>.<attempt>`
-after all gates; main pushes and manual delivery add `-main`, which Helm installs
-only when that exact version is requested. Product `VERSION` remains `appVersion`. CI records the tested
+Only a release of the agent publishes this chart, after all gates and with the
+number of the release (`agent/VERSION`) as `version` and `appVersion`. CI records the tested
 image digest and source revision as evidence. A new chart version rolls the pods;
 an explicit `latest` still forces `Always`; explicit `Never` remains available
 for preloaded images. Platform: linux/amd64. Supply environment endpoints and
