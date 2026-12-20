@@ -7,9 +7,9 @@ restart never changes the agent version. Main-channel build images are kept for
 180 days (the newest 20 always); use release charts for long-lived installs. Legacy `image.digest` values are
 accepted during upgrades but ignored, including with `--reuse-values`.
 
-Main pushes and manual delivery publish stable chart versions
-`<product-major>.<run_number>.<attempt>` after all gates; matching release tags use
-the same numbering. Product `VERSION` remains `appVersion`. CI records the tested
+Release tags publish stable chart versions `<product-major>.<run_number>.<attempt>`
+after all gates; main pushes and manual delivery add `-main`, which Helm installs
+only when that exact version is requested. Product `VERSION` remains `appVersion`. CI records the tested
 image digest and source revision as evidence. A new chart version rolls the pods;
 an explicit `latest` still forces `Always`; explicit `Never` remains available
 for preloaded images. Platform: linux/amd64. Supply environment endpoints and
