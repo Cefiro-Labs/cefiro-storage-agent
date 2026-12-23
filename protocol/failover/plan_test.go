@@ -830,3 +830,48 @@ func TestProtectRequiresOneReplicationSecretPerSide(t *testing.T) {
 		}
 	}
 }
+
+func TestFailbackKeepsPromotionAcrossUnrelatedRuns(t *testing.T) {
+	f := splitFacts()
+	f.LastMove = f.LastRun
+	f.LastRun = &Run{Action: GroupProtect, Outcome: RunSucceeded, EndedAt: ptr(t0.Add(-time.Minute))}
+	f.reportedAfterTheRun()
+	p, g := planOf(f, GroupFailback)
+	require.True(t, p.CanRun, "%v", p.Blockers)
+	require.Equal(t, SidePeer, g.Active)
+	require.Equal(t, SideHome, p.Source)
+	p, _ = planOf(f, GroupProtect)
+	require.False(t, p.CanRun)
+	f.LastMove = nil
+	p, _ = planOf(f, GroupFailback)
+	require.False(t, p.CanRun)
+}
+
+func TestFailoverCanReplaceStoppedRunAfterSiteLoss(t *testing.T) {
+	for _, action := range []string{GroupProtect, GroupRelocate} {
+		f := protectedFacts()
+		if action == GroupProtect {
+			f.Home.Replications = f.Home.Replications[:1]
+		}
+		r, _, _ := startRun(f, action, "")
+		w, ff := newWorld(f)
+		ff.Home.Agent.Connected = false
+		ff.Home.Agent.DisconnectedSince = ptr(ff.Now)
+		r, _ = drive(r, w, 400, nil)
+		require.Equal(t, PhaseStopped, r.Phase)
+		ff.OpenRun = &r
+		ff.Now = ff.Now.Add(time.Hour)
+		p, _ := planOf(*ff, GroupFailover)
+		if action == GroupProtect {
+			require.NotContains(t, blockerCodes(p), BlockRunOpen)
+			require.Contains(t, blockerCodes(p), "recovery_record_missing")
+		} else {
+			require.True(t, p.CanRun, "%v", p.Blockers)
+		}
+		require.Equal(t, SideHome, p.Source)
+		require.Equal(t, r.ID, p.Supersedes)
+		r.PromoteSent = true
+		p, _ = planOf(*ff, GroupFailover)
+		require.False(t, p.CanRun)
+	}
+}

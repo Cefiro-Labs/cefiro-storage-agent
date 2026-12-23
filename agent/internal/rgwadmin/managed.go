@@ -2,6 +2,7 @@ package rgwadmin
 
 import (
 	"context"
+	"slices"
 
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
@@ -49,12 +50,12 @@ func userCRNames(cr *unstructured.Unstructured, t target, uid string) bool {
 	if cluster == "" {
 		cluster = cr.GetNamespace()
 	}
-	return store == t.store && cluster == t.namespace
+	return (store == t.store || slices.Contains(t.peers, store)) && cluster == t.namespace
 }
 
 // bucketOwnedBy: an ObjectBucket of this store whose additionalState names uid
 // as the Ceph user (the generated one, or a bucketOwner's).
 func bucketOwnedBy(ob *unstructured.Unstructured, t target, uid string) bool {
 	state, _, _ := unstructured.NestedStringMap(ob.Object, "spec", "additionalState")
-	return state["cephUser"] == uid && state["objectStoreName"] == t.store && state["objectStoreNamespace"] == t.namespace
+	return state["cephUser"] == uid && (state["objectStoreName"] == t.store || slices.Contains(t.peers, state["objectStoreName"])) && state["objectStoreNamespace"] == t.namespace
 }

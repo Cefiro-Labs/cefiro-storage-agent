@@ -129,8 +129,25 @@ const otherRunMessage = "A %s run of this namespace with another cluster has not
 
 // supersedable reports whether an open run is a relocate whose demotion failed
 // or expired, which a failover may replace (criterion 25).
-func supersedable(r *Run) bool {
-	if r == nil || r.Action != GroupRelocate || r.Phase != PhaseStopped || r.PromoteSent {
+func supersedable(f Facts) bool {
+	r := f.OpenRun
+	if r == nil || r.Phase != PhaseStopped || r.PromoteSent || r.hasStep(stepRestore) || (r.Action != GroupRelocate && r.Action != GroupProtect) {
+		return false
+	}
+	for _, st := range r.Steps {
+		if st.Status == StepSent || st.Status == StepUncertain {
+			return false
+		}
+	}
+	src := r.Source
+	if r.Action == GroupProtect {
+		src = r.Target
+	}
+	agent := f.side(src).Agent
+	if !agent.Connected && agent.DisconnectedSince != nil && !agent.DisconnectedSince.After(f.Now.Add(-DisconnectedForFailover)) {
+		return true
+	}
+	if r.Action != GroupRelocate {
 		return false
 	}
 	if r.StopCode == StopDemotionPending {
@@ -238,9 +255,12 @@ func BuildPlan(f Facts, g Group, req PlanRequest) Plan {
 	case GroupRelocate, GroupFailover:
 		p.Source, p.Target = pl.a, pl.o
 	}
-	pl.superseding = req.Action == GroupFailover && supersedable(f.OpenRun)
+	pl.superseding = req.Action == GroupFailover && supersedable(f)
 	if pl.superseding {
 		p.Source, p.Target = f.OpenRun.Source, f.OpenRun.Target
+		if f.OpenRun.Action == GroupProtect {
+			p.Source, p.Target = p.Target, p.Source
+		}
 		p.Supersedes = f.OpenRun.ID
 	}
 	if slices.Contains(RunActions, req.Action) && f.OpenRun != nil && !pl.superseding {
@@ -324,6 +344,9 @@ func (pl *planner) protect() {
 	req := pl.req
 	add := pl.add
 	pl.writing = []string{a, o}
+	if g.State == GroupSplit || g.State == GroupFailedOver {
+		add(Blocker{Code: BlockNotProtected, Message: "Resolve the failover before protecting more claims."})
+	}
 	p.Interval = req.Interval
 	if p.Interval == "" {
 		p.Interval = DefaultInterval
@@ -493,6 +516,9 @@ func (pl *planner) move() {
 	} else {
 		pl.writing = []string{tgt}
 		add(prereqBlockers(f, tgt, true)...)
+		if g.State == GroupSplit {
+			pl.notes = append(pl.notes, "The old primary may be frozen at the previous failover. Writes since promotion may be absent from this copy.")
+		}
 		sa := srcFacts.Agent
 		offered := !sa.Connected && sa.DisconnectedSince != nil && !sa.DisconnectedSince.After(f.Now.Add(-DisconnectedForFailover))
 		switch {
@@ -560,6 +586,9 @@ func (pl *planner) failback() {
 	}
 	add(prereqBlockers(f, src, false)...)
 	lf := lastFailover(f)
+	if g.State == GroupSplit && (lf == nil || lf.Source != src || lf.Target != p.Target) {
+		add(Blocker{Code: BlockNotSplit, Message: "The previous failover does not establish which cluster can safely be resynced."})
+	}
 	for _, row := range g.Claims {
 		if row.Coverage != CoverageCovered {
 			continue

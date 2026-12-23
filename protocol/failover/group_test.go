@@ -321,8 +321,13 @@ func TestAnotherApplicationsUnmirroredImagesDoNotDegradeTheGroup(t *testing.T) {
 		for _, n := range []string{"data", "wal"} {
 			f.repOf(SideHome, n).LastSyncTime = nil
 		}
-		f.Peer.Images[key] = ImageFacts{Mirrored: true, State: "up+replaying"} // no timestamp, so no lag in seconds
+		// No timestamp, so no lag in seconds; the mirroring read calls such a copy lagging.
+		f.Peer.Images[key] = ImageFacts{Mirrored: true, State: "up+replaying", Lagging: true}
 		g := BuildGroup(testKey(), f)
+		assert.Equal(t, GroupDegraded, g.State, "%v", g.Reasons)
+		assert.Contains(t, g.Reasons[0], "first sync")
+		f.Peer.Images[key] = ImageFacts{Mirrored: true, State: "up+replaying"}
+		g = BuildGroup(testKey(), f)
 		assert.Equal(t, GroupDegraded, g.State, "%v", g.Reasons)
 		assert.Contains(t, g.Reasons[0], "first sync")
 		p, _ := planOf(f, GroupRelocate)

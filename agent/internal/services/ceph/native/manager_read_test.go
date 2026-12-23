@@ -274,6 +274,7 @@ func TestManagerCommandIsRefusedNotStartedWhenTheProcessSlotsAreExhausted(t *tes
 	require.NoError(t, c.Connect(context.Background()))
 	defer func() { _ = c.Close(context.Background()) }()
 
+	awaitIdleNativeSlots(t)
 	before := len(nativeOperationSlots)
 	held := 0
 	for len(nativeOperationSlots) < cap(nativeOperationSlots) {
@@ -314,6 +315,7 @@ func TestAnAbandonedManagerCommandKeepsItsSlotUntilTheNativeCallReturns(t *testi
 		ops.closeDrainTimeout = 5 * time.Second
 		_ = c.Close(context.Background())
 	}()
+	awaitIdleNativeSlots(t)
 	before := len(nativeOperationSlots)
 
 	_, _, err := c.ManagerCommand(context.Background(), []byte(`{"prefix":"osd purge","id":2}`))
@@ -345,6 +347,7 @@ func TestManagerCommandNotStartedOnlyWhenTheHandleCannotBeOpened(t *testing.T) {
 		c := newNativeTestClient(readyConnInfo("rook-ceph"), ops.nativeCephOps)
 		require.NoError(t, c.Connect(context.Background()))
 		defer func() { _ = c.Close(context.Background()) }()
+		awaitIdleNativeSlots(t)
 		before := len(nativeOperationSlots)
 
 		_, _, err := c.ManagerCommand(context.Background(), []byte(`{"prefix":"osd purge","id":2}`))

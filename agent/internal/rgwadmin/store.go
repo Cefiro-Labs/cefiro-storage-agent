@@ -12,6 +12,8 @@ import (
 // target is what a live CephObjectStore tells the executor about where to dial.
 type target struct {
 	store     string
+	peers     []string // the other stores of its zone in the namespace
+	zoned     bool     // spec.zone names a zone, which other stores and clusters may serve
 	namespace string
 	port      int64
 	dnsName   string // spec.hosting.advertiseEndpoint.dnsName: an extra name the certificate may carry
@@ -67,7 +69,32 @@ func (e *Executor) resolveStore(ctx context.Context, namespace string, args map[
 		return target{}, refuse(api.CodeNoEndpoint, mutation)
 	}
 	dns, _, _ := unstructured.NestedString(live.Object, "spec", "hosting", "advertiseEndpoint", "dnsName")
-	return target{store: store, namespace: namespace, port: securePort, dnsName: dns}, nil
+	t := target{store: store, namespace: namespace, port: securePort, dnsName: dns}
+	zone, _, err := unstructured.NestedString(live.Object, "spec", "zone", "name")
+	if mutation && err != nil {
+		return target{}, refuse(api.CodeManagedUnchecked, true)
+	}
+	t.zoned = zone != ""
+	if mutation && t.zoned {
+		stores, err := e.kube.List(ctx, gvkStore, namespace, "")
+		if err != nil {
+			return target{}, refuse(api.CodeManagedUnchecked, true)
+		}
+		for i := range stores {
+			other := &stores[i]
+			if other.GetNamespace() != namespace || other.GetName() == store {
+				continue
+			}
+			z, _, err := unstructured.NestedString(other.Object, "spec", "zone", "name")
+			if err != nil {
+				return target{}, refuse(api.CodeManagedUnchecked, true)
+			}
+			if z == zone {
+				t.peers = append(t.peers, other.GetName())
+			}
+		}
+	}
+	return t, nil
 }
 
 func asInt64(v any) int64 {

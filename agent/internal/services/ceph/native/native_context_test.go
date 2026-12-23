@@ -50,6 +50,7 @@ func TestNativeQoSReadDistinguishesMissingMetadataFromFailure(t *testing.T) {
 // In the bubble, synctest.Wait returns once the released native call has given
 // its slot back, so no polling budget can expire under a slow scheduler.
 func TestNativeCancellationRetainsCapacityUntilCallFinishes(t *testing.T) {
+	awaitIdleNativeSlots(t) // outside the bubble, where the earlier calls run
 	synctest.Test(t, testNativeCancellationRetainsCapacityUntilCallFinishes)
 }
 

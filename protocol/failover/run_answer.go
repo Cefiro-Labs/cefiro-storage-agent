@@ -270,7 +270,10 @@ func effectShown(r *Run, f Facts, st Step) bool {
 	case stepPromote:
 		return allRunClaims(r, func(rc RunClaim) bool { rep, ok := tgtReps[rc.Name]; return ok && rep.State == StatePrimary })
 	case stepRestore:
-		return allRunClaims(r, func(rc RunClaim) bool { rep, ok := srcReps[rc.Name]; return ok && rep.State == StatePrimary })
+		return allRunClaims(r, func(rc RunClaim) bool {
+			rep, ok := srcReps[rc.Name]
+			return ok && rep.State == StatePrimary && st.StartedAt != nil && rep.ObservedAt != nil && rep.ObservedAt.After(*st.StartedAt)
+		})
 	case stepResync:
 		return allRunClaims(r, func(rc RunClaim) bool {
 			if !rc.Resync {
@@ -490,6 +493,17 @@ func Abort(r Run, now time.Time) (Run, string) {
 	}
 	switch {
 	case r.Action == GroupRelocate && !r.PromoteSent && !r.hasStep(stepRestore):
+		demoted := false
+		for _, st := range r.Steps {
+			if st.Name == stepDemote && (st.StartedAt != nil || st.Attempts > 0 || st.Status != StepPending) {
+				demoted = true
+			}
+		}
+		if !demoted {
+			r.Phase, r.Outcome, r.StopCode, r.WaitSince, r.UpdatedAt, r.EndedAt = PhaseEnded, RunAborted, "", nil, now, &now
+			r.Message = "Aborted before demotion."
+			return r, ""
+		}
 		r = cloneRun(r)
 		keep := 0
 		for keep < len(r.Steps) && r.Steps[keep].Status == StepSucceeded {

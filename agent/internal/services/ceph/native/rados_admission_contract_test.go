@@ -13,6 +13,7 @@ import (
 // The budget tests fill the process-wide slot channels: they, and every test
 // that dials or runs native calls, must not run in parallel with each other.
 func TestNativeOperationBudgetRejectsExcessAndRecoversAfterRelease(t *testing.T) {
+	awaitIdleNativeSlots(t)
 	c := connectedClient(t)
 	defer c.Close(context.Background())
 	releases := []func(){}

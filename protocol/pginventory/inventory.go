@@ -110,12 +110,20 @@ func (p Part) validateConfirm() error {
 }
 
 // Severity matches exact Ceph state tokens: inactive must not match active.
+// A reported PG state without the exact "active" token does not serve I/O and
+// is critical (including "unknown", "creating", "activating", "peered", etc.),
+// as are active states carrying critical damage or availability tokens.
 func Severity(state string) string {
 	tokens := map[string]bool{}
 	for _, s := range strings.Split(state, "+") {
-		tokens[s] = true
+		if s != "" {
+			tokens[s] = true
+		}
 	}
-	for _, s := range []string{"incomplete", "inconsistent", "stale", "down", "peering", "inactive", "recovery_unfound", "backfill_unfound"} {
+	if !tokens["active"] {
+		return "critical"
+	}
+	for _, s := range []string{"incomplete", "inconsistent", "stale", "down", "peering", "inactive", "recovery_unfound", "backfill_unfound", "unknown", "failed_repair", "snaptrim_error"} {
 		if tokens[s] {
 			return "critical"
 		}
@@ -125,7 +133,7 @@ func Severity(state string) string {
 			return "warning"
 		}
 	}
-	if tokens["active"] && tokens["clean"] {
+	if tokens["clean"] {
 		return "healthy"
 	}
 	return "unknown"

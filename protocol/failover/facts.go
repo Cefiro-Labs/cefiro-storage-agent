@@ -14,6 +14,8 @@ type Facts struct {
 	// that has (nil when none).
 	OpenRun *Run
 	LastRun *Run
+	// LastMove is the latest successful failover, failback or relocate.
+	LastMove *Run
 	// OtherRun is the namespace's run with another peer that has not ended. It
 	// blocks this group's runs, since one namespace holds one open run, but it
 	// is not this group's to show, resume, abort or supersede.

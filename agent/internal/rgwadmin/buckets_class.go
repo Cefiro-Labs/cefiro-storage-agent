@@ -30,7 +30,8 @@ const (
 )
 
 // classOfBucket judges the rows of the table in order from live lists: an ObjectBucket of this store that names
-// the bucket, a COSI Bucket of a Rook driver that names it, Rook's own names and users, Cefiro's admin user, and
+// the bucket, a COSI Bucket of a Rook driver that names it, on a store of a zone a claim user as the owner (the
+// claim may live in another cluster of the zone), Rook's own names and users, Cefiro's admin user, and
 // native otherwise. A list that cannot be read is managed_unchecked, not started.
 func (s *session) classOfBucket(ctx context.Context, name, owner string) (bucketClass, error) {
 	lctx, cancel := context.WithTimeout(ctx, s.bounds.call)
@@ -54,6 +55,8 @@ func (s *session) classOfBucket(ctx context.Context, name, owner string) (bucket
 		}
 	}
 	switch {
+	case s.t.zoned && api.ManagedByName(owner) == api.ManagerClaimOwner:
+		return classClaim, nil
 	case strings.HasPrefix(name, rookCheckerPrefix), owner == api.RookAdminUser, owner == api.RookDashboardUser:
 		return classRookInternal, nil
 	case strings.HasSuffix(owner, api.AdminUserSuffix):
@@ -66,6 +69,11 @@ func (s *session) classOfBucket(ctx context.Context, name, owner string) (bucket
 // spec.additionalState names (both keys) or, without both, the Service of spec.endpoint.bucketHost: Rook before
 // v1.11 wrote no additionalState, and the API's store dependents count those buckets the same way.
 func claimNamesBucket(ob *unstructured.Unstructured, t target, name string) bool {
+	for _, store := range t.peers {
+		if claimNamesBucket(ob, target{namespace: t.namespace, store: store}, name) {
+			return true
+		}
+	}
 	state, _, _ := unstructured.NestedStringMap(ob.Object, "spec", "additionalState")
 	if state["objectStoreName"] != "" && state["objectStoreNamespace"] != "" {
 		if state["objectStoreName"] != t.store || state["objectStoreNamespace"] != t.namespace {

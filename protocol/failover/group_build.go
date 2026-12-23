@@ -245,12 +245,16 @@ func anyPrimary(reps map[string]ReplicationFacts) bool {
 	return false
 }
 
-// lastFailover is the latest run when it is a succeeded failover.
+// lastFailover preserves the promotion and fence across unrelated runs.
 func lastFailover(f Facts) *Run {
-	if f.LastRun != nil && f.LastRun.Action == GroupFailover && f.LastRun.Outcome == RunSucceeded {
-		return f.LastRun
+	r := f.LastMove
+	if r == nil {
+		r = f.LastRun
 	}
-	return nil
+	if r == nil || r.Action != GroupFailover || r.Outcome != RunSucceeded || r.Home.ReplacedBy(f.Home.Cluster) || r.Peer.ReplacedBy(f.Peer.Cluster) {
+		return nil
+	}
+	return r
 }
 
 // activeSide is the side whose Cefiro replications are primary; on a split the
@@ -525,7 +529,7 @@ func groupState(f Facts, g Group, sr splitRead, a Side) (string, []string) {
 	return GroupProtected, []string{fmt.Sprintf("All %d claims are covered and nothing is degraded.", g.Covered)}
 }
 
-// failedOverReason is the reason of the failed-over state: the last run was a
+// failedOverReason is the reason of the failed-over state: the last successful move was a
 // failover and its source cluster has not reported since.
 func failedOverReason(f Facts) (string, bool) {
 	lf := lastFailover(f)
@@ -539,7 +543,7 @@ func failedOverReason(f Facts) (string, bool) {
 		end = &e
 	}
 	if src.Cluster.ObservedAt == nil || src.Cluster.ObservedAt.Before(*end) {
-		return fmt.Sprintf("The last run was a failover and %s has not reported since.", f.label(lf.Source)), true
+		return fmt.Sprintf("The last successful move was a failover and %s has not reported since.", f.label(lf.Source)), true
 	}
 	return "", false
 }
@@ -681,15 +685,15 @@ func ownImageFault(a, o Side, row ClaimRow) string {
 	if row.LagSeconds != nil && time.Duration(*row.LagSeconds)*time.Second > lagLimit(a, row.Replication) {
 		return fmt.Sprintf("The copy of claim %s lags behind its image.", row.Name)
 	}
+	// A snapshot copy that has not finished its first sync has no timestamp, so no lag in seconds: it holds no
+	// complete copy yet. The mirroring read calls it lagging too, so its own reason goes first.
+	if cp.LastSyncedAt == nil && cp.LagSeconds == nil && snapshotClass(a, row.Replication) {
+		return fmt.Sprintf("The copy of claim %s has not finished its first sync.", row.Name)
+	}
 	// The mirroring read's own call covers what the lag in seconds cannot: a journal copy that falls behind, and a
 	// copy that is missing.
 	if img.Lagging || cp.Lagging {
 		return fmt.Sprintf("The copy of claim %s is behind or missing.", row.Name)
-	}
-	// A snapshot copy that has not finished its first sync has no timestamp, so no lag in seconds: it holds no
-	// complete copy yet.
-	if cp.LastSyncedAt == nil && cp.LagSeconds == nil && snapshotClass(a, row.Replication) {
-		return fmt.Sprintf("The copy of claim %s has not finished its first sync.", row.Name)
 	}
 	return ""
 }

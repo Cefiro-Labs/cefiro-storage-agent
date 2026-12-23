@@ -250,6 +250,10 @@ func TestAbortRules(t *testing.T) {
 		assert.Equal(t, BlockAbortTooLate, code, a)
 	}
 	rl := stopped(GroupRelocate)
+	early, code := Abort(rl, now)
+	require.Empty(t, code)
+	require.Equal(t, PhaseEnded, early.Phase)
+	require.False(t, early.hasStep(stepRestore))
 	rl.PromoteSent = true
 	_, code = Abort(rl, now)
 	assert.Equal(t, BlockAbortTooLate, code)
