@@ -56,7 +56,7 @@ func (g *gatewayClient) classify(err error, op string) *Error {
 	if g.status != 0 {
 		return &Error{Code: g.statusCode(err, op), Mutation: mutation}
 	}
-	if !g.wrote {
+	if !g.written() {
 		return &Error{Code: api.CodeUnreachable, Mutation: mutation}
 	}
 	if isDeadline(err) {

@@ -48,6 +48,52 @@ func (e *Executor) patchPool(ctx context.Context, namespace, name string, patch 
 	return err
 }
 
+// poolPatchAttempts is how many times a pool patch is sent when Kubernetes
+// refuses it because the pool changed after it was read: Rook writes the
+// status of a mirrored pool about once a minute.
+const poolPatchAttempts = 3
+
+// unpatchedError is a pool patch that was certainly not applied, for a reason
+// the agent found and not the API server.
+type unpatchedError struct{ why string }
+
+func (e *unpatchedError) Error() string { return e.why }
+
+// notApplied reports whether err proves the pool was not changed.
+func notApplied(err error) bool {
+	var stopped *unpatchedError
+	return refusedByServer(err) || errors.As(err, &stopped)
+}
+
+// patchLivePool sends the patch build makes for the pool p. One refused as a
+// conflict or as a failed test (a 409 or a 422) while the pool has another
+// resource version than the patch tested is built again from a new read of the
+// same pool, which build checks again, poolPatchAttempts times in all. A pool
+// whose deletion was asked for meanwhile is somebody's decision this action did
+// not read: the refusal stands. A nil patch has nothing to change. The error of
+// a patch whose outcome is unknown is never notApplied, and that patch is never
+// sent again.
+func (e *Executor) patchLivePool(ctx context.Context, namespace string, p poolState, build func(poolState) ([]byte, error)) error {
+	for attempt := 1; ; attempt++ {
+		patch, err := build(p)
+		if err != nil {
+			return &unpatchedError{err.Error()}
+		}
+		if patch == nil {
+			return nil
+		}
+		err = e.patchPool(ctx, namespace, p.Name, patch)
+		if attempt >= poolPatchAttempts || (!apierrors.IsConflict(err) && !apierrors.IsInvalid(err)) {
+			return err
+		}
+		now, readErr := e.getPool(ctx, namespace, p.Name)
+		if readErr != nil || now.UID != p.UID || now.ResourceVersion == p.ResourceVersion || now.Deleting != p.Deleting {
+			return err // it did not change, is not the pool the patch was for, or is being deleted
+		}
+		p = now
+	}
+}
+
 // deleteSecretByUID deletes the Secret only if it still has that UID. A Secret
 // that is gone, or that has another UID (not the one this pairing made), is
 // not an error: there is nothing of ours to delete.

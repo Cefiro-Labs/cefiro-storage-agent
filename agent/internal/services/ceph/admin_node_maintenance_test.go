@@ -188,12 +188,14 @@ func TestInspectNodeMaintenanceFailsOnAnyMissingFact(t *testing.T) {
 		prefix  string
 		reply   string
 		failure error
+		// answered is Ceph's own answer: asking again gets the same.
+		answered bool
 	}{
 		{name: "health fails", prefix: "health", failure: errors.New("boom")},
 		{name: "health unreadable", prefix: "health", reply: `{}`},
 		{name: "osd ok-to-stop fails other than EBUSY", prefix: "osd ok-to-stop", failure: codedErr{code: -11}},
 		{name: "mon ok-to-stop times out", prefix: "mon ok-to-stop", failure: codedErr{code: -110}},
-		{name: "mds ok-to-stop denied", prefix: "mds ok-to-stop", failure: codedErr{code: -13}},
+		{name: "mds ok-to-stop denied", prefix: "mds ok-to-stop", failure: codedErr{code: -13}, answered: true},
 		{name: "osd dump unreadable", prefix: "osd dump", reply: `{}`},
 		{name: "osd without up", prefix: "osd dump", reply: `{"osds":[{"osd":3,"in":1}]}`},
 		{name: "osd up null", prefix: "osd dump", reply: `{"osds":[{"osd":3,"up":null,"in":1}]}`},
@@ -203,7 +205,7 @@ func TestInspectNodeMaintenanceFailsOnAnyMissingFact(t *testing.T) {
 		{name: "invalid up state", prefix: "osd dump", reply: `{"osds":[{"osd":3,"up":-1,"in":1}]}`},
 		{name: "invalid in state", prefix: "osd dump", reply: `{"osds":[{"osd":3,"up":0,"in":2}]}`},
 		{name: "osd tree unreadable", prefix: "osd tree", reply: `[`},
-		{name: "osd missing from the tree", prefix: "osd tree", reply: `{"nodes":[{"id":-1,"name":"default","type":"root"}]}`},
+		{name: "osd missing from the tree", prefix: "osd tree", reply: `{"nodes":[{"id":-1,"name":"default","type":"root"}]}`, answered: true},
 		{name: "pg list unreadable", prefix: "pg dump", reply: `{}`},
 		{name: "pg without a state", prefix: "pg dump", reply: `[{"pgid":"1.0"}]`},
 		{name: "quorum unreadable", prefix: "quorum_status", reply: `{}`},
@@ -220,6 +222,7 @@ func TestInspectNodeMaintenanceFailsOnAnyMissingFact(t *testing.T) {
 			}
 			_, err := inspectFacts(t, mock, req)
 			require.Error(t, err)
+			require.Equal(t, tc.answered, cephAnswered(err), "%v", err)
 		})
 	}
 }

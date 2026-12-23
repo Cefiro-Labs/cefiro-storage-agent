@@ -224,9 +224,10 @@ func TestRunConfigMapEvents_SkipsAndEmptyHosts(t *testing.T) {
 // Criterion 37 (ceph-admin-operations): a successful mutation re-collects its
 // namespace at once. A single mon or mgr command also re-collects after each
 // settle delay (an MDS or MGR failover promotes its standby over seconds); a
-// native operation only at once. A read (the preflight verdicts and the native
-// cephx_inspect included), a failure, an uncertain outcome or a not-started
-// refusal re-collects nothing, then or later.
+// native operation only at once. A mutation whose outcome is unknown re-collects
+// as a successful one does; a read (the preflight verdicts and the native
+// cephx_inspect included), a refusal of Ceph or of the agent re-collects
+// nothing, then or later.
 func TestSuccessfulMutationReCollectsAtSettleDelays(t *testing.T) {
 	settle := []time.Duration{3 * time.Second, 10 * time.Second, 30 * time.Second}
 	require.Equal(t, settle, newTestDependencies().notifyDelays)
@@ -321,25 +322,36 @@ func TestSuccessfulMutationReCollectsAtSettleDelays(t *testing.T) {
 		verdict.monErrByPrefix["osd ok-to-stop"] = codedErr{code: -16}
 		require.Equal(t, nudges{}, execute(t, verdict, "osd_ok_to_stop", validAdminArgs["osd_ok_to_stop"], false), "a preflight verdict at rc -16")
 	})
-	t.Run("a failure, an uncertain outcome or a not-started refusal never", func(t *testing.T) {
+	settled, once := nudges{atOnce: 1, later: settle}, nudges{atOnce: 1}
+	t.Run("what may have changed something, and never a refusal", func(t *testing.T) {
 		for name, tc := range map[string]struct {
 			op     string
 			args   map[string]string
 			inject func(*mockCephClient)
+			want   nudges
 		}{
-			"refused by Ceph":         {"osd_set_flag", validAdminArgs["osd_set_flag"], func(m *mockCephClient) { m.monErrByPrefix["osd set"] = codedErr{code: -22} }},
-			"timed out":               {"osd_set_flag", validAdminArgs["osd_set_flag"], func(m *mockCephClient) { m.monErrByPrefix["osd set"] = codedErr{code: -110} }},
-			"refused before dispatch": {"osd_set_flag", validAdminArgs["osd_set_flag"], func(m *mockCephClient) { m.monErrByPrefix["osd set"] = codedErr{code: -13} }},
-			"invalid arguments":       {"osd_set_flag", map[string]string{"flag": "full"}, func(*mockCephClient) {}},
-			"native failure":          {"rbd_qos_set", validAdminArgs["rbd_qos_set"], func(m *mockCephClient) { m.qosErr = codedErr{code: -22} }},
-			"native uncertain":        {"rbd_snap_rm", validAdminArgs["rbd_snap_rm"], func(m *mockCephClient) { m.snapRmErr = context.DeadlineExceeded }},
-			"native not started":      {"rbd_trash_purge", validAdminArgs["rbd_trash_purge"], func(m *mockCephClient) { m.trashErr = cephcontract.NotStarted("%w", context.DeadlineExceeded) }},
-			"guard refusal":           {"osd_purge", map[string]string{"id": "4"}, func(*mockCephClient) {}},
+			"timed out":        {"osd_set_flag", validAdminArgs["osd_set_flag"], func(m *mockCephClient) { m.monErrByPrefix["osd set"] = codedErr{code: -110} }, settled},
+			"cancelled":        {"osd_set_flag", validAdminArgs["osd_set_flag"], func(m *mockCephClient) { m.monErrByPrefix["osd set"] = context.Canceled }, settled},
+			"native uncertain": {"rbd_snap_rm", validAdminArgs["rbd_snap_rm"], func(m *mockCephClient) { m.snapRmErr = context.DeadlineExceeded }, once},
+			"native failure":   {"rbd_qos_set", validAdminArgs["rbd_qos_set"], func(m *mockCephClient) { m.qosErr = codedErr{code: -22} }, once},
+			"not sent": {"osd_set_flag", validAdminArgs["osd_set_flag"], func(m *mockCephClient) {
+				m.monErrByPrefix["osd set"] = cephcontract.NotStarted("%w", context.DeadlineExceeded)
+			}, nudges{}},
+			"refused by Ceph":         {"osd_set_flag", validAdminArgs["osd_set_flag"], func(m *mockCephClient) { m.monErrByPrefix["osd set"] = codedErr{code: -22} }, nudges{}},
+			"refused before dispatch": {"osd_set_flag", validAdminArgs["osd_set_flag"], func(m *mockCephClient) { m.monErrByPrefix["osd set"] = codedErr{code: -13} }, nudges{}},
+			"invalid arguments":       {"osd_set_flag", map[string]string{"flag": "full"}, func(*mockCephClient) {}, nudges{}},
+			"native not started":      {"rbd_trash_purge", validAdminArgs["rbd_trash_purge"], func(m *mockCephClient) { m.trashErr = cephcontract.NotStarted("%w", context.DeadlineExceeded) }, nudges{}},
+			"guard refusal":           {"osd_purge", map[string]string{"id": "4"}, func(*mockCephClient) {}, nudges{}},
 		} {
 			mock := cluster()
 			tc.inject(mock)
-			require.Equal(t, nudges{}, execute(t, mock, tc.op, tc.args, true), name)
+			require.Equal(t, tc.want, execute(t, mock, tc.op, tc.args, true), name)
 		}
+	})
+	t.Run("a read that timed out never", func(t *testing.T) {
+		mock := cluster()
+		mock.monErrByPrefix["osd ok-to-stop"] = codedErr{code: -110}
+		require.Equal(t, nudges{}, execute(t, mock, "osd_ok_to_stop", validAdminArgs["osd_ok_to_stop"], true))
 	})
 }
 

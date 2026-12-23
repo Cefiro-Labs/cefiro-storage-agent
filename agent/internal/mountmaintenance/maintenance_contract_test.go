@@ -189,7 +189,7 @@ func TestTransitionsEvictionsAndRefusalsAreLogged(t *testing.T) {
 	})
 	unmounting := advanceToNodePhase(t, c, req, start(t, c, req), "verifying_unmount")
 	k.PrependReactor("get", "nodes", func(ktesting.Action) (bool, runtime.Object, error) {
-		return true, nil, errors.New("unavailable")
+		return true, nil, apierrors.NewForbidden(schema.GroupResource{Resource: "nodes"}, "node", nil)
 	})
 	s := advance(t, c, req, unmounting)
 	require.NotEmpty(t, s.Blockers)

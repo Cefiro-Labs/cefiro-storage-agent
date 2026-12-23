@@ -40,7 +40,7 @@ func cephxQueryError(what string, err error) error {
 	case cephcontract.HasErrno(err, cephcontract.ErrnoENOENT) || cephcontract.HasErrno(err, cephcontract.ErrnoEINVAL):
 		return fmt.Errorf("%s is unavailable: this Ceph release does not support it (code %d)", what, code)
 	case cephcontract.HasErrno(err, cephcontract.ErrnoEACCES) || cephcontract.HasErrno(err, cephcontract.ErrnoEPERM):
-		return fmt.Errorf("%s was refused: the agent's cephx user lacks the capability for it (code %d)", what, code)
+		return cephcontract.Answered(fmt.Errorf("%s was refused: the agent's cephx user lacks the capability for it (code %d)", what, code))
 	case coded:
 		return fmt.Errorf("%s failed (code %d)", what, code)
 	default:

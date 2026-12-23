@@ -436,7 +436,7 @@ func TestLedgerFailuresNeverClaimMutationNotStarted(t *testing.T) {
 		}, "different payload"},
 		{"ledger capacity exhausted", func(_ *testing.T, cp *CommandProcessor, _ *effectSpy) *v1.Command {
 			for i := 0; i < 4096; i++ {
-				cp.ledger.reserve(cp.run.get(), fmt.Sprint("pending-", i), [32]byte{})
+				cp.ledger.reserve(cp.run.get(), fmt.Sprint("pending-", i), [32]byte{}, func() {})
 			}
 			return deleteCmd("id", "pod")
 		}, "capacity exhausted"},

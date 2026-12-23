@@ -19,8 +19,9 @@ import (
 )
 
 // Daemons reads the service map and the manager map, which must answer, and the
-// monitors' sessions, which may not: without them a mirror peer's daemon is not
-// told, and its watcher stays a consumer, the safe side.
+// daemons' status and the monitors' sessions, which may not: without them a
+// pool's replayer or a mirror peer's daemon is not told, and its watcher stays a
+// consumer, the safe side.
 func (s *mirrorFailoverSession) Daemons(ctx context.Context) ([]cephcontract.DaemonClient, error) {
 	services, _, err := cephCommand(ctx, s.client, map[string]any{"prefix": "service dump"})
 	if err != nil {
@@ -39,6 +40,9 @@ func (s *mirrorFailoverSession) Daemons(ctx context.Context) ([]cephcontract.Dae
 		return nil, fmt.Errorf("reading the manager map: %w", err)
 	}
 	out = append(out, clients...)
+	if status, _, err := cephCommand(ctx, s.client, map[string]any{"prefix": "service status"}); err == nil {
+		out = append(out, poolReplayers(status)...)
+	}
 	return append(out, s.peerDaemonSessions(ctx)...), nil
 }
 
@@ -62,12 +66,6 @@ func serviceMirrorDaemons(raw []byte) ([]cephcontract.DaemonClient, error) {
 			Metadata struct {
 				InstanceID string `json:"instance_id"`
 			} `json:"metadata"`
-			// TaskStatus is what the daemon reports per pool it replays; each
-			// pool's replayer holds its own connection, and so its own global id,
-			// its instance_id.
-			TaskStatus map[string]struct {
-				InstanceID json.RawMessage `json:"instance_id"`
-			} `json:"task_status"`
 		}
 		// "summary" and anything else that is not a registration is no daemon.
 		if json.Unmarshal(entry, &d) != nil || (d.GID == 0 && d.Addr == "" && d.Metadata.InstanceID == "") {
@@ -88,34 +86,43 @@ func serviceMirrorDaemons(raw []byte) ([]cephcontract.DaemonClient, error) {
 			c.Addrs = []string{d.Addr}
 		}
 		out = append(out, c)
-		out = append(out, poolReplayers(d.TaskStatus)...)
 	}
 	return out, nil
 }
 
-// poolReplayers are the per-pool connections of an rbd-mirror daemon, from the
-// task_status of its service-map entry: the instance_id of each pool is the
-// global id the pool's replayer opens images with, not the daemon's own. The
-// id is a string or a number; one that is neither is no replayer.
-func poolReplayers(status map[string]struct {
-	InstanceID json.RawMessage `json:"instance_id"`
-}) []cephcontract.DaemonClient {
+// poolReplayers are the per-pool connections of the rbd-mirror daemons, from a
+// `service status`: each pool's replayer opens its images with a connection of
+// its own, whose global id is the pool's instance_id and not the daemon's. The
+// daemon reports its pools as one JSON text under status.json, keyed by pool id
+// (tools/rbd_mirror/ServiceDaemon.cc), which is where the rbd CLI reads them
+// too (MirrorDaemonServiceInfo.cc); the service map's task_status does not hold
+// them. The id is a string or a number; one that is neither is no replayer.
+func poolReplayers(raw []byte) []cephcontract.DaemonClient {
+	var services map[string]json.RawMessage
+	var daemons map[string]struct {
+		Status struct {
+			JSON string `json:"json"`
+		} `json:"status"`
+	}
+	if json.Unmarshal(raw, &services) != nil || json.Unmarshal(services["rbd-mirror"], &daemons) != nil {
+		return nil
+	}
 	var out []cephcontract.DaemonClient
-	for _, pool := range status {
-		var id int64
-		var text string
-		switch {
-		case json.Unmarshal(pool.InstanceID, &text) == nil:
-			n, err := strconv.ParseInt(text, 10, 64)
-			if err != nil {
-				continue
-			}
-			id = n
-		case json.Unmarshal(pool.InstanceID, &id) != nil:
+	for _, daemon := range daemons {
+		var pools map[string]json.RawMessage
+		if json.Unmarshal([]byte(daemon.Status.JSON), &pools) != nil {
 			continue
 		}
-		if id != 0 {
-			out = append(out, cephcontract.DaemonClient{Kind: cephcontract.DaemonKindRBDMirror, GlobalID: id})
+		for _, raw := range pools {
+			var pool struct {
+				InstanceID json.RawMessage `json:"instance_id"`
+			}
+			if json.Unmarshal(raw, &pool) != nil {
+				continue
+			}
+			if id, err := strconv.ParseInt(strings.Trim(string(pool.InstanceID), `"`), 10, 64); err == nil && id != 0 {
+				out = append(out, cephcontract.DaemonClient{Kind: cephcontract.DaemonKindRBDMirror, GlobalID: id})
+			}
 		}
 	}
 	slices.SortFunc(out, func(a, b cephcontract.DaemonClient) int { return cmp.Compare(a.GlobalID, b.GlobalID) })

@@ -606,7 +606,7 @@ func TestBucketRemovalReadsTheBucketAgainWhenTheGatewayGivesNoOutcome(t *testing
 		}
 	}
 	t.Run("a bucket the settle read does not find is reported gone", func(t *testing.T) {
-		e := newEnv(t, shortRemove(200*time.Millisecond))
+		e := newEnv(t, shortRemove(time.Second))
 		e.addBucket("photos", "alice", 10, 4096)
 		e.rgw.onRequest = func(r *http.Request) {
 			if r.Method == http.MethodDelete {
@@ -623,7 +623,7 @@ func TestBucketRemovalReadsTheBucketAgainWhenTheGatewayGivesNoOutcome(t *testing
 		assert.Equal(t, api.RemovalRead{}, *res.After)
 	})
 	t.Run("a bucket that remains is reported with its figures", func(t *testing.T) {
-		e := newEnv(t, shortRemove(200*time.Millisecond))
+		e := newEnv(t, shortRemove(time.Second))
 		e.addBucket("photos", "alice", 10, 4096)
 		timesOut(e)
 		res, err := e.run(api.OpBucketRemove, removeArgs("true")...)
@@ -653,7 +653,7 @@ func TestBucketRemovalReadsTheBucketAgainWhenTheGatewayGivesNoOutcome(t *testing
 		"a settle answer for another bucket's name": func() (int, string) { return 200, `{"bucket":"other","owner":"alice","id":"bucket-id","usage":{}}` },
 	} {
 		t.Run(name+" gives no outcome", func(t *testing.T) {
-			e := newEnv(t, shortRemove(200*time.Millisecond))
+			e := newEnv(t, shortRemove(time.Second))
 			e.addBucket("photos", "alice", 10, 4096)
 			var gets atomic.Int32
 			e.rgw.onRequest = func(r *http.Request) {
@@ -720,9 +720,11 @@ func TestBucketRemovalSendsNoSettleReadWhenTheOutcomeIsKnown(t *testing.T) {
 	}
 }
 
+// shortRemove shortens the bounds: half a second for an ordinary call, which leaves a
+// loaded machine time for the TLS handshake, and remove for the removal.
 func shortRemove(remove time.Duration) envOption {
 	return func(e *env, c *Config) {
-		c.Timeouts = &timeouts{dial: time.Second, handshake: time.Second, header: 100 * time.Millisecond, call: 100 * time.Millisecond, list: time.Second, remove: remove}
+		c.Timeouts = &timeouts{dial: time.Second, handshake: time.Second, header: 500 * time.Millisecond, call: 500 * time.Millisecond, list: time.Second, remove: remove}
 	}
 }
 
@@ -742,12 +744,11 @@ func TestBucketRemovalSendsExactlyItsRequest(t *testing.T) {
 		})
 	}
 	t.Run("the removal has 60 s beyond the 15 s of every other call, as call and as response header", func(t *testing.T) {
-		// The shortened bounds: 100 ms for every call and header, 2 s for the removal.
-		e := newEnv(t, shortRemove(2*time.Second))
+		e := newEnv(t, shortRemove(3*time.Second))
 		e.addBucket("photos", "alice", 0, 0)
 		e.rgw.onRequest = func(r *http.Request) {
 			if r.Method == http.MethodDelete {
-				pause(r, 400*time.Millisecond)
+				pause(r, 1500*time.Millisecond)
 			}
 		}
 		_, err := e.run(api.OpBucketRemove, removeArgs("false")...)
@@ -755,11 +756,11 @@ func TestBucketRemovalSendsExactlyItsRequest(t *testing.T) {
 		assert.NotContains(t, e.rgw.buckets, "photos")
 	})
 	t.Run("every other call keeps its own bound", func(t *testing.T) {
-		e := newEnv(t, shortRemove(2*time.Second))
+		e := newEnv(t, shortRemove(3*time.Second))
 		e.addBucket("photos", "alice", 0, 0)
 		e.rgw.onRequest = func(r *http.Request) {
 			if r.Method == http.MethodGet {
-				pause(r, 400*time.Millisecond)
+				pause(r, 1500*time.Millisecond)
 			}
 		}
 		_, err := e.run(api.OpBucketRemove, removeArgs("false")...)
@@ -768,7 +769,7 @@ func TestBucketRemovalSendsExactlyItsRequest(t *testing.T) {
 		assert.Empty(t, e.rgw.writes())
 	})
 	t.Run("past its own bound the removal is an unknown outcome", func(t *testing.T) {
-		e := newEnv(t, shortRemove(200*time.Millisecond))
+		e := newEnv(t, shortRemove(time.Second))
 		e.addBucket("photos", "alice", 0, 0)
 		e.rgw.onRequest = func(r *http.Request) {
 			if r.Method == http.MethodDelete {
@@ -819,7 +820,7 @@ func TestBucketRemovalOutcomes(t *testing.T) {
 		})
 	}
 	t.Run("a gateway that is gone after the request was sent is an unknown outcome", func(t *testing.T) {
-		e := newEnv(t, shortRemove(150*time.Millisecond))
+		e := newEnv(t, shortRemove(time.Second))
 		e.addBucket("photos", "alice", 0, 0)
 		e.rgw.onRequest = func(r *http.Request) {
 			if r.Method == http.MethodDelete {

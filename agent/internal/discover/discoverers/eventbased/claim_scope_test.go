@@ -121,6 +121,95 @@ func TestClassAddedQueuesTheScanThatDecidesItsClaims(t *testing.T) {
 	require.Len(t, drainChanges(d), 1)
 }
 
+// Spec: agent-data-scope criterion 8. Deleting a class deletes nothing it
+// provisioned, and changing one's parameters means deleting it and creating it
+// again: what the objects record of their own driver keeps them reported.
+func TestScanKeepsTheClaimsAndSnapshotsOfADeletedClass(t *testing.T) {
+	provisioned := func(name, annotation, driver string) unstructured.Unstructured {
+		obj := scopedObject("PersistentVolumeClaim", name, "storageClassName", "deleted")
+		obj.SetAnnotations(map[string]string{annotation: driver})
+		return obj
+	}
+	bound := func(kind, name, classField, contentField, content string) unstructured.Unstructured {
+		obj := scopedObject(kind, name, classField, "deleted")
+		obj.Object["status"] = map[string]interface{}{contentField: content}
+		return obj
+	}
+	content := func(kind, name, driver string) unstructured.Unstructured {
+		return unstructured.Unstructured{Object: map[string]interface{}{"kind": kind, "metadata": map[string]interface{}{"name": name}, "spec": map[string]interface{}{"driver": driver}}}
+	}
+	const ceph, ebs = "rook-ceph.rbd.csi.ceph.com", "ebs.csi.aws.com"
+	rm := &fakeObserver{items: map[string][]unstructured.Unstructured{
+		"PersistentVolumeClaim": {
+			provisioned("ceph-pvc", "volume.kubernetes.io/storage-provisioner", ceph),
+			provisioned("ceph-beta-pvc", "volume.beta.kubernetes.io/storage-provisioner", ceph),
+			provisioned("ebs-pvc", "volume.kubernetes.io/storage-provisioner", ebs),
+			scopedObject("PersistentVolumeClaim", "pending-pvc", "storageClassName", "deleted"),
+		},
+		"VolumeSnapshotContent": {content("VolumeSnapshotContent", "c-ceph", ceph), content("VolumeSnapshotContent", "c-ebs", ebs)},
+		"VolumeSnapshot": {
+			bound("VolumeSnapshot", "ceph-snap", "volumeSnapshotClassName", "boundVolumeSnapshotContentName", "c-ceph"),
+			bound("VolumeSnapshot", "ebs-snap", "volumeSnapshotClassName", "boundVolumeSnapshotContentName", "c-ebs"),
+			bound("VolumeSnapshot", "unread-content", "volumeSnapshotClassName", "boundVolumeSnapshotContentName", "c-gone"),
+			scopedObject("VolumeSnapshot", "unbound-snap", "volumeSnapshotClassName", "deleted"),
+		},
+		"VolumeGroupSnapshotContent": {content("VolumeGroupSnapshotContent", "g-ceph", ceph)},
+		"VolumeGroupSnapshot": {
+			bound("VolumeGroupSnapshot", "ceph-group", "volumeGroupSnapshotClassName", "boundVolumeGroupSnapshotContentName", "g-ceph"),
+			// A content of the other kind says nothing of a group.
+			bound("VolumeGroupSnapshot", "wrong-kind", "volumeGroupSnapshotClassName", "boundVolumeGroupSnapshotContentName", "c-ceph"),
+		},
+	}}
+	d := NewEventBasedCephDiscoverer(rm, slog.New(slog.NewTextHandler(io.Discard, nil)), config.DiscoveryConfig{EventSendTimeout: time.Second, ChangeBufferSize: 64})
+	var reported []string
+	scanOnce(t, context.Background(), d, func(cs *core.ChangeSet) error {
+		for _, c := range cs.Updated {
+			if scopedClaimKind(c.Identifier.Kind) {
+				reported = append(reported, c.Identifier.Name)
+			}
+		}
+		return nil
+	})
+	require.ElementsMatch(t, []string{"ceph-pvc", "ceph-beta-pvc", "ceph-snap", "ceph-group"}, reported)
+	require.Equal(t, map[string]string{
+		"PersistentVolumeClaim/ceph-pvc": "uid-ceph-pvc", "PersistentVolumeClaim/ceph-beta-pvc": "uid-ceph-beta-pvc",
+		"VolumeSnapshot/ceph-snap": "uid-ceph-snap", "VolumeGroupSnapshot/ceph-group": "uid-ceph-group",
+	}, d.getStorageNamespaces()["app"], "their Events and their pods' logs follow them")
+
+	// The watch decides them as the scan did, from the contents it published.
+	for _, item := range []struct {
+		gvk schema.GroupVersionKind
+		obj unstructured.Unstructured
+	}{
+		{schema.GroupVersionKind{Version: "v1", Kind: "PersistentVolumeClaim"}, rm.items["PersistentVolumeClaim"][0]},
+		{schema.GroupVersionKind{Group: snapshotAPIGroup, Version: "v1", Kind: "VolumeSnapshot"}, rm.items["VolumeSnapshot"][0]},
+	} {
+		d.processResourceEvent(context.Background(), item.gvk, &item.obj, watch.Modified)
+		require.Len(t, drainChanges(d), 1, "%s: a change of it is reported", item.gvk.Kind)
+		require.Zero(t, queuedScans(d))
+		d.handleResourceDeletion(context.Background(), item.gvk, &item.obj)
+		require.Len(t, drainChanges(d), 1, "%s: and so is its deletion", item.gvk.Kind)
+		queuedScans(d) // a deletion may queue the scan that sweeps after it
+	}
+}
+
+// Every kind that decides a scoped kind is listed before it: one pass is enough.
+func TestTheKindsThatDecideAClaimAreScannedBeforeIt(t *testing.T) {
+	position := map[string]int{}
+	for i, gvk := range scannedKinds {
+		position[gvk.Kind] = i + 1
+	}
+	for _, k := range storageKinds {
+		for _, decider := range []string{k.classKind, k.content} {
+			if decider == "" {
+				continue
+			}
+			require.NotZero(t, position[scannedClassKind(decider)], decider)
+			require.Less(t, position[scannedClassKind(decider)], position[k.kind], "%s before %s", decider, k.kind)
+		}
+	}
+}
+
 func TestClaimBackingFailsClosed(t *testing.T) {
 	classes := map[string]bool{"StorageClass/ceph": true, "StorageClass/ebs": false}
 	pvc := func(class string) map[string]interface{} {
@@ -131,6 +220,35 @@ func TestClaimBackingFailsClosed(t *testing.T) {
 	require.Equal(t, backingUndecided, backingOfClaim("PersistentVolumeClaim", pvc("new"), classes))
 	require.Equal(t, backingUndecided, backingOfClaim("PersistentVolumeClaim", pvc(""), classes))
 	require.Equal(t, backingUndecided, backingOfClaim("PersistentVolumeClaim", pvc("ceph"), nil))
+}
+
+// Criterion 8: the provisioner a claim records decides once its class is not
+// known, and never against a known one: a claim restored from another cluster's
+// backup carries that cluster's annotation.
+func TestAClaimsRecordedProvisionerDecidesWithoutItsClass(t *testing.T) {
+	classes := map[string]bool{"StorageClass/ceph": true, "StorageClass/ebs": false}
+	const current, beta = "volume.kubernetes.io/storage-provisioner", "volume.beta.kubernetes.io/storage-provisioner"
+	const ceph, ebs = "rook-ceph.rbd.csi.ceph.com", "ebs.csi.aws.com"
+	for name, c := range map[string]struct {
+		class       string
+		annotations map[string]string
+		want        claimBacking
+	}{
+		"Ceph, of an EBS class":          {"ebs", map[string]string{current: ceph}, backingOther},
+		"EBS, of a Ceph class":           {"ceph", map[string]string{current: ebs}, backingCeph},
+		"EBS, of a class not known":      {"gone", map[string]string{current: ebs}, backingUndecided},
+		"EBS, of no class":               {"", map[string]string{current: ebs}, backingOther},
+		"Ceph, of a deleted class":       {"gone", map[string]string{current: ceph}, backingCeph},
+		"Ceph, of no class":              {"", map[string]string{current: ceph}, backingCeph},
+		"beta alone":                     {"gone", map[string]string{beta: ceph}, backingCeph},
+		"the current one before beta":    {"", map[string]string{current: ebs, beta: ceph}, backingOther},
+		"an empty one records nothing":   {"gone", map[string]string{current: ""}, backingUndecided},
+		"an empty one falls to the beta": {"gone", map[string]string{current: "", beta: ceph}, backingCeph},
+	} {
+		obj := scopedObject("PersistentVolumeClaim", "x", "storageClassName", c.class)
+		obj.SetAnnotations(c.annotations)
+		require.Equal(t, c.want, backingOfClaim("PersistentVolumeClaim", obj.Object, classes), name)
+	}
 }
 
 // A command's echo (NotifyResourcePatched) of a claim is reported only for a

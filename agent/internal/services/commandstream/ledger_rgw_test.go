@@ -28,10 +28,10 @@ func TestLedgerReplaysRGWResultsWithoutTheSecret(t *testing.T) {
 	runs := 0
 	exec := func() *v1.CommandResult { runs++; return rgwResult("rgw-1", out) }
 
-	first := ledger.run(context.Background(), cmd, exec)
+	first := ledger.run(context.Background(), cmd, func() {}, exec)
 	assert.Contains(t, first.GetCephAdminCommandResponse().GetJsonOutput(), ledgerCanary, "the first delivery's answer carries the secret")
 
-	replay := ledger.run(context.Background(), cmd, exec)
+	replay := ledger.run(context.Background(), cmd, func() {}, exec)
 	require.Equal(t, 1, runs, "the duplicate did not run again")
 	replayed := replay.GetCephAdminCommandResponse().GetJsonOutput()
 	assert.NotContains(t, replayed, ledgerCanary)
@@ -48,14 +48,14 @@ func TestLedgerReplaysRGWResultsWithoutTheSecret(t *testing.T) {
 	bad := cephOperation("rgw_key_create", 0)
 	bad.Id = "rgw-2"
 	replayBad := &commandLedger{}
-	replayBad.run(context.Background(), bad, func() *v1.CommandResult { return rgwResult("rgw-2", "not json "+ledgerCanary) })
-	got := replayBad.run(context.Background(), bad, func() *v1.CommandResult { return nil })
+	replayBad.run(context.Background(), bad, func() {}, func() *v1.CommandResult { return rgwResult("rgw-2", "not json "+ledgerCanary) })
+	got := replayBad.run(context.Background(), bad, func() {}, func() *v1.CommandResult { return nil })
 	assert.Empty(t, got.GetCephAdminCommandResponse().GetJsonOutput())
 
 	rados := cephOperation("osd_out", 0)
 	rados.Id = "rados-1"
 	radosLedger := &commandLedger{}
-	radosLedger.run(context.Background(), rados, func() *v1.CommandResult { return rgwResult("rados-1", "plain text output") })
-	got = radosLedger.run(context.Background(), rados, func() *v1.CommandResult { return nil })
+	radosLedger.run(context.Background(), rados, func() {}, func() *v1.CommandResult { return rgwResult("rados-1", "plain text output") })
+	got = radosLedger.run(context.Background(), rados, func() {}, func() *v1.CommandResult { return nil })
 	assert.Equal(t, "plain text output", got.GetCephAdminCommandResponse().GetJsonOutput())
 }

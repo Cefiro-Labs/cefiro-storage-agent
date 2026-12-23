@@ -155,7 +155,6 @@ var promFamilies = sync.OnceValues(func() ([]*dto.MetricFamily, error) {
 	core.AddWatcher(0)
 	metrics.DropCounter(metrics.DropScraper, "telemetry_queue_full").Add(0)
 	reg.MustRegister(metrics.CephNativeFamilies()...)
-	metrics.SetCephNativeSlotsInUse(metrics.CephNativeSlotOperation, 0)
 	return reg.Gather()
 })
 

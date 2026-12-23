@@ -91,6 +91,12 @@ const serviceDump = `{"epoch":3,"services":{
   "rbd-mirror":{"daemons":{"summary":"","4147":{"start_epoch":2,"gid":4147,"addr":"10.0.0.5:0/3300123456","metadata":{"id":"a","instance_id":"4147"}}}},
   "rgw":{"daemons":{"summary":"","9":{"gid":9,"addr":"10.0.0.7:0/1"}}}}}`
 
+// serviceStatus is what `service status` answers: the rbd-mirror daemon reports
+// its pools as one JSON text (tools/rbd_mirror/ServiceDaemon.cc), each with the
+// global id of the connection its replayer opens images with.
+const serviceStatus = `{"rbd-mirror":{"4147":{"status_stamp":"2026-12-22T09:00:00.000000+0000","last_beacon":"2026-12-22T09:00:01.000000+0000","status":{
+  "json":"{\"1\":{\"name\":\"rbd\",\"callouts\":{},\"image_assigned_count\":2,\"instance_id\":\"4325\",\"leader\":true,\"namespaces\":{}}}"}}}}`
+
 const mgrDump = `{"active_name":"a","active_clients":[{"name":"rbd_support","addrvec":[{"type":"v2","addr":"10.0.0.6:0","nonce":777}]}],"standbys":[]}`
 
 // Criterion 20: the daemons that hold images open are read from Ceph. The
@@ -101,6 +107,7 @@ func TestMirrorFailoverSessionReadsTheDaemonsFromCeph(t *testing.T) {
 	mock := newMockCephClient(readyConnInfo("rook-ceph"))
 	mock.monByPrefix["service dump"] = []byte(serviceDump)
 	mock.monByPrefix["mgr dump"] = []byte(mgrDump)
+	mock.monByPrefix["service status"] = []byte(serviceStatus)
 	mock.monByPrefix["quorum_status"] = []byte(`{"quorum_names":["a","b","c"]}`)
 	failover := &failoverMock{mockCephClient: mock, sessions: map[string][]byte{
 		"a": []byte(`[{"entity_name":"client.admin","global_id":1,"addrs":{"addrvec":[{"type":"v2","addr":"10.0.0.9:0","nonce":9}]}},
@@ -119,6 +126,7 @@ func TestMirrorFailoverSessionReadsTheDaemonsFromCeph(t *testing.T) {
 	require.Equal(t, []cephcontract.DaemonClient{
 		{Kind: cephcontract.DaemonKindRBDMirror, GlobalID: 4147, Addrs: []string{"10.0.0.5:0/3300123456"}},
 		{Kind: cephcontract.DaemonKindMgr, Addrs: []string{"10.0.0.6:0/777"}},
+		{Kind: cephcontract.DaemonKindRBDMirror, GlobalID: 4325},
 		{Kind: cephcontract.DaemonKindRBDMirror, GlobalID: 88, Addrs: []string{"192.168.100.211:0/4242", "192.168.100.211:0/4242"}},
 		{Kind: cephcontract.DaemonKindMgr, GlobalID: 6, Addrs: []string{"10.0.0.6:0/55"}},
 	}, got)
@@ -154,6 +162,13 @@ func TestMirrorFailoverSessionDaemonsDegradeOnlyOnTheMonitorSessions(t *testing.
 		require.NoError(t, err)
 		require.Len(t, got, 2)
 	})
+	t.Run("daemons whose status cannot be read", func(t *testing.T) {
+		mock := cluster()
+		mock.monErrByPrefix["service status"] = errors.New("timed out")
+		got, err := open(&failoverMock{mockCephClient: mock}).Daemons(context.Background())
+		require.NoError(t, err)
+		require.Len(t, got, 2, "the replayers stay consumers unless a monitor names them")
+	})
 	t.Run("an unreadable service map", func(t *testing.T) {
 		mock := cluster()
 		mock.monErrByPrefix["service dump"] = errors.New("no manager")
@@ -169,19 +184,21 @@ func TestMirrorFailoverSessionDaemonsDegradeOnlyOnTheMonitorSessions(t *testing.
 }
 
 // Criterion 20: a pool's replayer holds its own connection, so the instance id
-// each pool reports under the daemon's task_status is a daemon's global id too;
-// a local watcher of the active image that is a replayer is no consumer even
-// when the monitors' sessions cannot be read. An id that is neither a string
-// nor a number tells nothing.
-func TestServiceMirrorDaemonsIncludeThePoolReplayers(t *testing.T) {
-	raw := []byte(`{"services":{"rbd-mirror":{"daemons":{"summary":"",
-	  "4147":{"gid":4147,"addr":"10.0.0.5:0/3300123456","metadata":{"id":"a"},
-	          "task_status":{"1":{"name":"rbd","instance_id":"4325"},"2":{"name":"other","instance_id":4400},"3":{"name":"bad","instance_id":"x"},"4":{"name":"none"}}}}}}}`)
-	got, err := serviceMirrorDaemons(raw)
-	require.NoError(t, err)
+// each pool reports in the daemon's status is a daemon's global id too; a local
+// watcher of the active image that is a replayer is no consumer even when the
+// monitors' sessions cannot be read. An id that is neither a string nor a
+// number, a pool that is no object and a daemon that reports nothing tell
+// nothing, and take nothing from the others.
+func TestThePoolReplayersAreReadFromTheDaemonsStatus(t *testing.T) {
+	raw := []byte(`{"rgw":{"9":{"status":{"json":"{\"1\":{\"instance_id\":\"9999\"}}"}}},
+	  "rbd-mirror":{
+	    "4147":{"status":{"json":"{\"1\":{\"name\":\"rbd\",\"instance_id\":\"4400\"},\"2\":{\"name\":\"other\",\"instance_id\":4325},\"3\":{\"name\":\"bad\",\"instance_id\":\"x\"},\"4\":{\"name\":\"none\"},\"5\":7}"}},
+	    "4148":{"status":{}},
+	    "4149":{"status":{"json":"not json"}}}}`)
 	require.Equal(t, []cephcontract.DaemonClient{
-		{Kind: cephcontract.DaemonKindRBDMirror, GlobalID: 4147, Addrs: []string{"10.0.0.5:0/3300123456"}},
 		{Kind: cephcontract.DaemonKindRBDMirror, GlobalID: 4325},
 		{Kind: cephcontract.DaemonKindRBDMirror, GlobalID: 4400},
-	}, got)
+	}, poolReplayers(raw))
+	require.Empty(t, poolReplayers([]byte(`{"mds":{}}`)))
+	require.Empty(t, poolReplayers([]byte(`[]`)))
 }

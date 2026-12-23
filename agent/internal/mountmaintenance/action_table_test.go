@@ -5,14 +5,15 @@ package mountmaintenance
 
 import (
 	"context"
-	"errors"
 	"testing"
 
 	v1 "github.com/Cefiro-Labs/cefiro-storage-agent/protocol/api/v1"
 	"github.com/Cefiro-Labs/cefiro-storage-agent/protocol/cephx"
 	"github.com/stretchr/testify/require"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/dynamic/fake"
 	kubefake "k8s.io/client-go/kubernetes/fake"
 	ktesting "k8s.io/client-go/testing"
@@ -66,8 +67,8 @@ var dispatchStates = []struct {
 	}},
 }
 
-// blockedCancellation is a cancellation whose last step could not read the
-// node: its blocker is persisted (criterion 22) and the node is still cordoned
+// blockedCancellation is a cancellation whose last step was refused the read
+// of the node: its blocker is persisted (criterion 22) and the node is still cordoned
 // with our marker.
 func blockedCancellation(t *testing.T, c *Controller, k *kubefake.Clientset, req *v1.CephxMountMaintenanceRequest) *cephx.MountMaintenance {
 	t.Helper()
@@ -77,7 +78,7 @@ func blockedCancellation(t *testing.T, c *Controller, k *kubefake.Clientset, req
 	failing := true
 	k.PrependReactor("get", "nodes", func(ktesting.Action) (bool, runtime.Object, error) {
 		if failing {
-			return true, nil, errors.New("unavailable")
+			return true, nil, apierrors.NewForbidden(schema.GroupResource{Resource: "nodes"}, "node", nil)
 		}
 		return false, nil, nil
 	})

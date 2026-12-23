@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"time"
 
 	v1 "github.com/Cefiro-Labs/cefiro-storage-agent/protocol/api/v1"
 	"github.com/Cefiro-Labs/cefiro-storage-agent/protocol/mirroring"
@@ -102,16 +103,21 @@ func (e *Executor) importToken(ctx context.Context, req *v1.MirrorPeeringRequest
 		return e.undoSecret(ctx, ns, res, "A peer of the source that does not pull (tx-only) could not be removed, so the pool was not patched")
 	}
 
-	patch, err := addPeerPatch(p, name, req.GetSourceFsid(), res.SecretUID)
-	if err == nil {
-		err = e.patchPool(ctx, ns, p.Name, patch)
-	}
+	err = e.patchLivePool(ctx, ns, p, func(p poolState) ([]byte, error) {
+		switch {
+		case !p.MirroringEnabled:
+			return nil, errors.New("mirroring was turned off on the pool")
+		case slices.Contains(p.SecretNames, name):
+			return nil, errors.New("the pool now references a Secret of this name")
+		}
+		return addPeerPatch(p, name, req.GetSourceFsid(), res.SecretUID)
+	})
 	switch {
 	case err == nil:
 		res.Applied = true
 		e.log.Info("mirror peering: imported", "pairing_id", id, "secret", name)
 		return outcome(res, "", false)
-	case refusedByServer(err) || patch == nil:
+	case notApplied(err):
 		return e.undoSecret(ctx, ns, res, "The pool patch was refused: "+reason(err))
 	}
 	// The patch may have been applied: the Secret stays, and the stored pool's
@@ -157,9 +163,16 @@ func removePeers(ctx context.Context, session cephcontract.MirrorPeeringSession,
 	return removed, nil
 }
 
+// undoTimeout bounds the delete of undoSecret.
+const undoTimeout = 10 * time.Second
+
 // undoSecret deletes the Secret this import created after its pool patch was
 // refused (criterion 25): not applied, or uncertain when the delete fails.
+// The command's own deadline may be what stopped the import, so the delete
+// has its own: a Secret left behind refuses the next pairing.
 func (e *Executor) undoSecret(ctx context.Context, ns string, res mirroring.PeeringResult, message string) *v1.MirrorPeeringResponse {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), undoTimeout)
+	defer cancel()
 	if err := e.deleteSecretByUID(ctx, ns, res.SecretName, res.SecretUID); err != nil {
 		res.LeftSecret = res.SecretName
 		return failed(res, message+"; the peer Secret could not be deleted")
@@ -187,8 +200,9 @@ func (e *Executor) livePool(ctx context.Context, req *v1.MirrorPeeringRequest) (
 
 // reason is an API server's refusal in a few words, never the request body.
 func reason(err error) string {
-	if err == nil {
-		return "no patch"
+	var stopped *unpatchedError
+	if errors.As(err, &stopped) {
+		return stopped.why
 	}
 	var status apierrors.APIStatus
 	if errors.As(err, &status) {

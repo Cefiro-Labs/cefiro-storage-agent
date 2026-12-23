@@ -231,7 +231,7 @@ func (sm *StreamManager) rejectSaturatedCommand(ctx context.Context, from receiv
 	result := &v1.CommandResult{
 		CommandId:          command.Id,
 		MutationNotStarted: notStarted,
-		Payload:            &v1.CommandResult_ErrorResponse{ErrorResponse: &v1.ErrorResponse{Error: "agent busy: command processor saturated; this delivery was rejected without running"}},
+		Payload:            &v1.CommandResult_ErrorResponse{ErrorResponse: &v1.ErrorResponse{Error: agentwire.AgentBusyPrefix + "command processor saturated; this delivery was rejected without running"}},
 	}
 	return sm.queueControlResult(ctx, from, withResultDelivery(received, result))
 }

@@ -154,8 +154,8 @@ func (a *AdminExecutor) ExecuteBoundAdminCommand(ctx context.Context, namespace,
 	}
 	out, status, settled, err := a.runMonCommand(ctx, client, run)
 	if settled {
-		// Mutation succeeded: re-collect at once and as the change settles. The
-		// owner was taken before the command ran, so a namespace torn down and
+		// The mutation succeeded, or may have: re-collect at once and as the
+		// change settles. The owner was taken before the command ran, so a namespace torn down and
 		// recreated meanwhile gets none of this operation's re-collects.
 		a.nudges.SettleNudges(notificationCtx, namespace) //nolint:contextcheck // the owner is the namespace's lifecycle context, on purpose not the command's, which ends with the reply
 	}
@@ -172,21 +172,25 @@ type adminRun struct {
 }
 
 // runNative runs a client-level operation (a librbd or multi-step native
-// call). changed reports a successful mutation, which owes a re-collect.
+// call). changed reports a mutation that succeeded or may have changed
+// something, which owes a re-collect: a multi-step call that failed without
+// not-started evidence may have done part of its work.
 func (a *AdminExecutor) runNative(ctx context.Context, client CephAdminClient, run adminRun) (out string, changed bool, err error) {
 	out, execErr := executeNativeAdmin(ctx, run.op, client, run.cmd)
 	if run.op.changesSnapshots && !cephcontract.IsNotStarted(execErr) {
 		a.epochs.Changed(run.namespace)
 	}
 	if execErr != nil {
-		return out, false, mapNativeAdminError(run.operation, run.readOnly, execErr)
+		return out, !run.readOnly && !cephcontract.IsNotStarted(execErr), mapNativeAdminError(run.operation, run.readOnly, execErr)
 	}
 	return out, !run.readOnly, nil
 }
 
 // runMonCommand sends the operation's single mon or mgr command. settled
-// reports a successful mutation, which owes a re-collect now and as the
-// change settles; a read changes nothing.
+// reports a mutation that succeeded, or whose outcome is unknown, which owes a
+// re-collect now and as the change settles: the answer to an unknown outcome
+// tells the user to check the cluster's state, so that state must be fresh. A
+// refusal and a read change nothing.
 func (a *AdminExecutor) runMonCommand(ctx context.Context, client CephAdminClient, run adminRun) (out string, status string, settled bool, err error) {
 	raw, status, err := executeCephAdminCommand(ctx, client, run.cmd)
 	if err != nil {
@@ -194,7 +198,7 @@ func (a *AdminExecutor) runMonCommand(ctx context.Context, client CephAdminClien
 		if run.op.bodyIsVerdict && json.Valid(raw) {
 			return string(raw), status, false, nil
 		}
-		return string(raw), status, false, mapCephCommandError(run.operation, run.readOnly, err, status)
+		return string(raw), status, !run.readOnly && outcomeIsUnknown(err), mapCephCommandError(run.operation, run.readOnly, err, status)
 	}
 	return string(raw), status, !run.readOnly, nil
 }
@@ -337,6 +341,13 @@ func mapCephCommandError(operation string, readOnly bool, err error, status stri
 		return fmt.Errorf("ceph %q failed: %w (%s)", operation, err, s)
 	}
 	return fmt.Errorf("ceph %q failed: %w", operation, err)
+}
+
+// outcomeIsUnknown reports whether a mutation's single command may have run
+// although it failed: it was sent, and what ended it was a timeout or a
+// cancellation, not Ceph's answer.
+func outcomeIsUnknown(err error) bool {
+	return !cephcontract.IsNotStarted(err) && (isTimeout(err) || errors.Is(err, context.Canceled))
 }
 
 // refusedBeforeDispatch reads the two refusals Ceph gives a single mon or mgr

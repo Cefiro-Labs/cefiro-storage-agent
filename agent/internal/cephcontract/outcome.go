@@ -66,6 +66,21 @@ func IsMutationStarted(err error) bool {
 	return errors.As(err, &started)
 }
 
+// answeredError is a read Ceph answered with something no repetition changes.
+type answeredError struct{ err error }
+
+func (e *answeredError) Error() string { return e.err.Error() }
+func (e *answeredError) Unwrap() error { return e.err }
+
+// CephAnswered tells the maintenance controllers, which import no Ceph
+// package, that asking again gets the same.
+func (e *answeredError) CephAnswered() bool { return true }
+
+// Answered marks err as Ceph's own answer to a read: a refusal, or a fact that
+// makes the read impossible. A caller that repeats a read that got no answer
+// does not repeat this one.
+func Answered(err error) error { return &answeredError{err: err} }
+
 // IsNotFound reports whether err is a Ceph ENOENT. go-ceph's sentinel
 // errors only compare against other cephError values (their Is() type-asserts),
 // so the reliable check is the ErrorCode() interface every errutil error carries.

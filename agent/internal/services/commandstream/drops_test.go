@@ -155,18 +155,54 @@ func TestWaitingResultsStayWithinByteBudget(t *testing.T) {
 			}
 		})
 	}
-	require.Eventually(t, func() bool { return int(refused.Load()) == producers-4 }, 5*time.Second, time.Millisecond,
-		"the results beyond the byte budget are refused without waiting")
+	require.Eventually(t, func() bool { return testutil.ToFloat64(counter) == before+producers-4 }, 5*time.Second, time.Millisecond,
+		"the results beyond the byte budget lose their output without waiting")
 	cp.waitingMu.Lock()
 	retained := cp.waitingBytes
 	cp.waitingMu.Unlock()
-	require.LessOrEqual(t, retained, int64(maxWaitingResultBytes), "waiting producers retain no more than the budget")
-	require.Equal(t, before+float64(producers-4), testutil.ToFloat64(counter))
+	require.LessOrEqual(t, retained, int64(maxWaitingResultBytes+(producers-4)*ledgerResultLimit), "waiting producers retain the budget and the short answers")
 	cancel()
 	wg.Wait()
 	cp.waitingMu.Lock()
 	require.Zero(t, cp.waitingBytes, "the budget is returned when the waiting ends")
 	cp.waitingMu.Unlock()
+	require.Zero(t, refused.Load(), "no answer is lost for size")
+}
+
+// Criterion 23: with the budget spent, a mutation still answers its outcome and
+// a read answers that the agent is busy; past the reserve an answer is lost.
+func TestAMutationsOutcomeOutlivesASpentResultBudget(t *testing.T) {
+	cp := NewCommandProcessor(discardLogger(), nil, nil, newRunContext(t.Context()), commandQueues{results: make(chan outgoingResult, 4)})
+	cp.waitingBytes = maxWaitingResultBytes
+	mutation := &v1.Command{Id: "purge", ResultDeliveryId: "delivery-1", Payload: &v1.Command_CephAdminCommandRequest{CephAdminCommandRequest: &v1.CephAdminCommandRequest{Namespace: "rook", Operation: "osd_purge"}}}
+	require.NoError(t, cp.sendCommandResult(receivedCommand{cmd: mutation}, &v1.CommandResult{CommandId: "purge", Payload: &v1.CommandResult_CephAdminCommandResponse{
+		CephAdminCommandResponse: &v1.CephAdminCommandResponse{Status: "purged osd.3", JsonOutput: strings.Repeat("x", 1<<20)}}}))
+	sent := (<-cp.resultChan)
+	require.Equal(t, "purged osd.3", sent.result.GetCephAdminCommandResponse().GetStatus())
+	require.Empty(t, sent.result.GetCephAdminCommandResponse().GetJsonOutput())
+	require.Equal(t, "delivery-1", sent.result.GetResultDeliveryId())
+	require.False(t, sent.result.GetMutationNotStarted())
+	sent.releaseBudget()
+	require.EqualValues(t, maxWaitingResultBytes, cp.waitingBytes)
+
+	read := &v1.Command{Id: "list", Payload: &v1.Command_ListResourcesRequest{ListResourcesRequest: &v1.ListResourcesRequest{}}}
+	require.False(t, commandNeedsDedup(read))
+	require.NoError(t, cp.sendCommandResult(receivedCommand{cmd: read}, &v1.CommandResult{CommandId: "list", Payload: &v1.CommandResult_ErrorResponse{
+		ErrorResponse: &v1.ErrorResponse{Error: strings.Repeat("x", 1<<20)}}}))
+	sent = <-cp.resultChan
+	require.Equal(t, "list", sent.result.GetCommandId())
+	require.Contains(t, sent.result.GetErrorResponse().GetError(), "agent busy")
+
+	// A short answer is delivered whole: the capabilities of a busy agent must
+	// not read as those of an older one.
+	probe := &v1.Command{Id: "probe", Payload: &v1.Command_CapabilitiesRequest{CapabilitiesRequest: &v1.CapabilitiesRequest{}}}
+	require.NoError(t, cp.sendCommandResult(receivedCommand{cmd: probe}, &v1.CommandResult{CommandId: "probe", Payload: &v1.CommandResult_CapabilitiesResponse{
+		CapabilitiesResponse: &v1.CapabilitiesResponse{Capabilities: []string{v1.CapabilityObjectStorage}}}}))
+	sent = <-cp.resultChan
+	require.Equal(t, []string{v1.CapabilityObjectStorage}, sent.result.GetCapabilitiesResponse().GetCapabilities())
+
+	cp.waitingBytes = maxWaitingResultBytes + reservedResultBytes
+	require.ErrorContains(t, cp.sendCommandResult(receivedCommand{cmd: mutation}, &v1.CommandResult{CommandId: "purge"}), "saturated")
 }
 
 func TestBufferedResultsShareTheProducerBudgetUntilAdmissionOrStop(t *testing.T) {
@@ -181,7 +217,9 @@ func TestBufferedResultsShareTheProducerBudgetUntilAdmissionOrStop(t *testing.T)
 	for i := range 7 {
 		require.NoError(t, put(fmt.Sprint(i)))
 	}
-	require.ErrorContains(t, put("over"), "saturated", "byte limit applies with channel slots still free")
+	require.Less(t, cp.waitingBytes, int64(maxWaitingResultBytes))
+	require.NoError(t, put("over"))
+	require.Less(t, cp.waitingBytes, int64(maxWaitingResultBytes), "the byte limit applies with channel slots still free: only a short answer is queued")
 	lane := deliveryLane{}
 	lane.admit(<-svc.queues.results)
 	require.Positive(t, lane.retainedBytes)

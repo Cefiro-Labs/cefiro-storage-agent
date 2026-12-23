@@ -76,6 +76,9 @@ func TestCephxInspectDistinguishesFailuresByCode(t *testing.T) {
 			_, err := inspectCephxKeys(context.Background(), client, nil)
 			require.ErrorContains(t, err, tc.want)
 			require.NotContains(t, err.Error(), "rados: ret")
+			// Only a refusal is an answer no repetition changes: the maintenance
+			// controllers read everything else again.
+			require.Equal(t, tc.want == "lacks the capability", cephAnswered(err))
 			if tc.want != "does not support it" {
 				require.NotContains(t, err.Error(), "does not support")
 			}
@@ -85,4 +88,11 @@ func TestCephxInspectDistinguishesFailuresByCode(t *testing.T) {
 			}
 		})
 	}
+}
+
+// cephAnswered is how the maintenance controllers, which import no Ceph
+// package, recognise an answer of Ceph's own.
+func cephAnswered(err error) bool {
+	var answered interface{ CephAnswered() bool }
+	return errors.As(err, &answered) && answered.CephAnswered()
 }

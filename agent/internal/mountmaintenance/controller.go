@@ -10,12 +10,15 @@ import (
 	"log/slog"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
+	"github.com/Cefiro-Labs/cefiro-storage-agent/protocol/agentwire"
 	v1 "github.com/Cefiro-Labs/cefiro-storage-agent/protocol/api/v1"
 	"github.com/Cefiro-Labs/cefiro-storage-agent/protocol/cephx"
 	"github.com/google/uuid"
 	"golang.org/x/sync/semaphore"
+	"golang.org/x/sync/singleflight"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -54,20 +57,24 @@ type Controller struct {
 	dynamic   dynamic.Interface
 	inspector CephxInspector
 	config    Config
-	gate      *semaphore.Weighted
+	gate      *semaphore.Weighted // one action that may write at a time
+	reads     *semaphore.Weighted // one status at a time, beside the action
+	statuses  singleflight.Group  // the status reads in flight
 	log       *slog.Logger
 	now       func() time.Time
 	observe   func(context.Context, *journal, cephx.MountNode) (*MountProbe, error)
+	// mu guards the three below, which a status and an action may use at once.
+	mu sync.Mutex
 	// loggedOperation and loggedOwners remember which owners were logged as
 	// recovered below their approved count, so steps and status reads log
-	// each once. They are used under gate.
+	// each once.
 	loggedOperation string
 	loggedOwners    map[types.UID]int
 	// controllersChecked holds, per consumer controller UID, when a read last
 	// found that it adds no plan blocker (criterion 36), so the plan and
 	// status reads the panel polls every 6 s read each controller at most
 	// once a minute. Every inventory that checks controllers drops the
-	// entries older than that. Used under gate.
+	// entries older than that.
 	controllersChecked map[types.UID]time.Time
 }
 
@@ -76,7 +83,7 @@ func New(kube kubernetes.Interface, dynamic dynamic.Interface, inspector CephxIn
 	if logger == nil {
 		logger = slog.New(slog.DiscardHandler)
 	}
-	c := &Controller{kube: kube, dynamic: dynamic, inspector: inspector, config: config, gate: semaphore.NewWeighted(1), log: logger, now: time.Now}
+	c := &Controller{kube: kube, dynamic: dynamic, inspector: inspector, config: config, gate: semaphore.NewWeighted(1), reads: semaphore.NewWeighted(1), log: logger, now: time.Now}
 	c.observe = c.probe
 	return c
 }
@@ -103,6 +110,9 @@ type journal struct {
 	ProbeDiscard         bool                   `json:"probe_discard,omitempty"`
 	ProbeWaits           int                    `json:"probe_waits,omitempty"`
 	RecoveryWaits        int                    `json:"recovery_waits,omitempty"`
+	ReadFailures         int                    `json:"read_failures,omitempty"` // consecutive steps whose read did not answer (criterion 47)
+	UnreadSince          time.Time              `json:"unread_since,omitzero"`   // when the first of them ended
+	Unread               *unreadNote            `json:"unread,omitempty"`        // the node message they stand in for
 	PreflightIndex       int                    `json:"preflight_index"`
 	CredentialCheckIndex int                    `json:"credential_check_index"`
 	PerClientEvidence    bool                   `json:"per_client_evidence,omitempty"`
@@ -157,19 +167,106 @@ func (c *Controller) Execute(ctx context.Context, req *v1.CephxMountMaintenanceR
 	if !actions[req.Action] {
 		return nil, errUnsupportedAction
 	}
-	if err := c.gate.Acquire(ctx, 1); err != nil {
-		return nil, err
+	// A read that hangs ends before the API stops waiting for a step, this
+	// one's or the next one's, which waits for its turn.
+	limit := agentwire.AgentMaintenanceActionTimeout
+	if req.Action == "start" {
+		limit = agentwire.AgentMaintenanceStartTimeout
 	}
-	defer c.gate.Release(1)
-	cm, saved, err := c.loadJournal(ctx, req)
-	var foreign *foreignJournalError
-	if errors.As(err, &foreign) {
-		return c.executeForeign(ctx, req, foreign, &writeAttempted)
+	ctx, cancel := context.WithTimeout(ctx, limit)
+	defer cancel()
+	if req.Action != "status" {
+		return c.run(ctx, req, &writeAttempted)
 	}
+	// Every open panel polls the status, and each poll reads the cluster:
+	// those that ask for the same at once share one answer.
+	key := fmt.Sprintf("%s/%s/%s/%d", req.Namespace, req.ClusterName, req.ClusterUid, req.Generation)
+	shared, err, _ := c.statuses.Do(key, func() (any, error) { return c.readStatus(ctx, req, &writeAttempted) })
 	if err != nil {
 		return nil, err
 	}
-	return c.executeJournal(ctx, req, cm, saved, &writeAttempted)
+	return shared.(*cephx.MountMaintenance), nil
+}
+
+// readStatus answers a status without taking the actions' turn: it writes
+// nothing, and its inventory, which on a large or slow cluster takes most of a
+// step's time, must keep no step or cancellation waiting. Statuses take turns
+// among themselves.
+func (c *Controller) readStatus(ctx context.Context, req *v1.CephxMountMaintenanceRequest, writeAttempted *bool) (*cephx.MountMaintenance, error) {
+	if err := c.reads.Acquire(ctx, 1); err != nil {
+		return nil, err
+	}
+	defer c.reads.Release(1)
+	cm, answer, err := c.perform(ctx, req, writeAttempted)
+	if err != nil {
+		return nil, err
+	}
+	// An action may have written the journal while the cluster was read. The
+	// answer is then the journal's, or this one, older than that action's own,
+	// would take the panel back. The check has time of its own (checkpoint): the
+	// reads that took all of the status's are when an action is likeliest to
+	// have come between, and an answer that cannot be checked is none. Evidence
+	// counts only against a live inventory.
+	check, cancel := checkpoint(ctx)
+	defer cancel()
+	now, moved, err := c.loadJournal(check, req)
+	var foreign *foreignJournalError
+	switch {
+	case errors.As(err, &foreign):
+		return answer, nil // it is not this cluster's operation that moved
+	case err != nil:
+		return nil, err
+	case now != nil && moved != nil && (cm == nil || now.ResourceVersion != cm.ResourceVersion):
+		moved.Status.Verified = false
+		return &moved.Status, nil
+	}
+	return answer, nil
+}
+
+// run takes the action's turn and runs it.
+func (c *Controller) run(ctx context.Context, req *v1.CephxMountMaintenanceRequest, writeAttempted *bool) (*cephx.MountMaintenance, error) {
+	if err := c.gate.Acquire(ctx, 1); err != nil {
+		if req.Action == "step" {
+			return c.busyStep(ctx, req)
+		}
+		return nil, err
+	}
+	defer c.gate.Release(1)
+	_, state, err := c.perform(ctx, req, writeAttempted)
+	return state, err
+}
+
+// perform runs the action on the journal as it is now, and returns the
+// ConfigMap it read (nil without one).
+func (c *Controller) perform(ctx context.Context, req *v1.CephxMountMaintenanceRequest, writeAttempted *bool) (*corev1.ConfigMap, *cephx.MountMaintenance, error) {
+	cm, saved, err := c.loadJournal(ctx, req)
+	var foreign *foreignJournalError
+	if errors.As(err, &foreign) {
+		state, err := c.executeForeign(ctx, req, foreign, writeAttempted)
+		return foreign.cm, state, err
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	state, err := c.executeJournal(ctx, req, cm, saved, writeAttempted)
+	return cm, state, err
+}
+
+// busyStep answers a step whose turn did not come in time with the persisted
+// status: it did nothing, and the caller's next step tries again.
+func (c *Controller) busyStep(ctx context.Context, req *v1.CephxMountMaintenanceRequest) (*cephx.MountMaintenance, error) {
+	ctx, cancel := checkpoint(ctx)
+	defer cancel()
+	_, saved, err := c.loadJournal(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	if saved == nil || req.OperationId != saved.Status.OperationID {
+		return nil, errOperationChanged
+	}
+	c.log.InfoContext(ctx, "Mount maintenance step waited for another action to end", "operation_id", saved.Status.OperationID, "phase", saved.Status.Phase)
+	saved.Status.Verified = false // verified only against a live inventory
+	return &saved.Status, nil
 }
 
 // foreignJournalError is loadJournal's answer for a well-formed journal bound
@@ -313,6 +410,15 @@ func (c *Controller) executeJournal(ctx context.Context, req *v1.CephxMountMaint
 		operation = saved.Status.OperationID
 	}
 	live, err := c.inventory(ctx, req, replaceable, operation)
+	if saved != nil && !replaceable && req.Action == "step" && saved.Status.Phase != "complete" && saved.Failure == "" {
+		missing := err
+		if err == nil {
+			missing = live.unread
+		}
+		if unanswered(missing) {
+			return c.stepWithoutInventory(ctx, req, cm, saved, missing)
+		}
+	}
 	if err != nil {
 		if saved != nil && req.Action == "status" {
 			saved.Status.Verified = false
@@ -325,7 +431,7 @@ func (c *Controller) executeJournal(ctx context.Context, req *v1.CephxMountMaint
 	if err != nil {
 		return nil, err
 	}
-	if !replaceable {
+	if saved != nil && !replaceable {
 		return c.advanceMaintenance(ctx, req, cm, saved, live)
 	}
 	switch req.Action {
@@ -377,7 +483,8 @@ func (c *Controller) advanceMaintenance(ctx context.Context, req *v1.CephxMountM
 		return nil, errOperationChanged
 	}
 	saved.Status.Blockers = live.status.Blockers
-	if blocker := fingerprintBlocker(saved, live); blocker != "" {
+	// A credential that could not be read is in the blockers, and is no change.
+	if blocker := fingerprintBlocker(saved, live); blocker != "" && live.unread == nil {
 		saved.Status.Blockers = append(saved.Status.Blockers, blocker)
 	}
 	switch req.Action {
@@ -385,6 +492,11 @@ func (c *Controller) advanceMaintenance(ctx context.Context, req *v1.CephxMountM
 		refreshMaintenanceStatus(saved)
 		return &saved.Status, nil
 	case "resume":
+		if live.unread != nil {
+			// The operation may still be running and reading again: a resume
+			// that changes nothing would replace its worker by one that stops.
+			return nil, live.unread
+		}
 		return c.resumeMaintenance(ctx, req, cm, saved)
 	case "step":
 		refreshMaintenanceStatus(saved)
@@ -403,11 +515,41 @@ func (c *Controller) stepMaintenance(ctx context.Context, req *v1.CephxMountMain
 		return &saved.Status, nil
 	}
 	before := snapshotPhases(saved)
-	if err := c.step(ctx, saved, live); err != nil {
+	saved.dropUnreadNote()
+	return c.endStep(ctx, cm, saved, before, c.step(ctx, saved, live))
+}
+
+// stepWithoutInventory is a step whose inventory did not answer: it has no
+// effect, and is counted and read again like any other step stopped by a read
+// (criterion 47).
+func (c *Controller) stepWithoutInventory(ctx context.Context, req *v1.CephxMountMaintenanceRequest, cm *corev1.ConfigMap, saved *journal, err error) (*cephx.MountMaintenance, error) {
+	if req.OperationId != saved.Status.OperationID {
+		return nil, errOperationChanged
+	}
+	if req.ExpectedResourceVersion != cm.ResourceVersion {
+		return &saved.Status, nil
+	}
+	saved.dropUnreadNote()
+	return c.endStep(ctx, cm, saved, snapshotPhases(saved), err)
+}
+
+// endStep records what a step that ended with err did: nothing is known to be
+// wrong after a read that did not answer, and any other error pauses the
+// operation.
+func (c *Controller) endStep(ctx context.Context, cm *corev1.ConfigMap, saved *journal, before phaseSnapshot, err error) (*cephx.MountMaintenance, error) {
+	switch {
+	case c.readAgain(ctx, saved, err):
+		// Nothing is known to be wrong: the next step reads again.
+	case err != nil:
 		saved.Failure = err.Error()
 		saved.Status.Blockers = []string{err.Error()}
 		c.log.WarnContext(ctx, "Mount maintenance step refused; operation paused", "operation_id", saved.Status.OperationID, "phase", saved.Status.Phase, "reason", err.Error())
 	}
+	return c.saveStep(ctx, cm, saved, before)
+}
+
+// saveStep logs what a step changed and writes its checkpoint.
+func (c *Controller) saveStep(ctx context.Context, cm *corev1.ConfigMap, saved *journal, before phaseSnapshot) (*cephx.MountMaintenance, error) {
 	c.logTransitions(ctx, saved, before)
 	return c.save(ctx, cm, saved)
 }
@@ -443,7 +585,10 @@ func (c *Controller) encode(ctx context.Context, j *journal) ([]byte, error) {
 	return data, nil
 }
 
+// write has time of its own (checkpoint).
 func (c *Controller) write(ctx context.Context, cm *corev1.ConfigMap, j *journal, data []byte) (*cephx.MountMaintenance, error) {
+	ctx, cancel := checkpoint(ctx)
+	defer cancel()
 	var err error
 	if cm == nil {
 		cm, err = c.kube.CoreV1().ConfigMaps(c.config.Namespace).Create(ctx, &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: journalName, Labels: map[string]string{"app.kubernetes.io/managed-by": "cefiro-storage-agent"}}, Data: map[string]string{journalDataKey: string(data)}}, metav1.CreateOptions{})
@@ -526,7 +671,7 @@ func (c *Controller) loadJournal(ctx context.Context, req *v1.CephxMountMaintena
 // negative: a hand-edited or restored journal must not skip probes or panic.
 func journalIndexesInRange(j *journal) bool {
 	n := len(j.Status.Nodes)
-	return j.PreflightIndex >= 0 && j.PreflightIndex <= n && j.CredentialCheckIndex >= 0 && j.CredentialCheckIndex <= n && j.ProbeFailures >= 0 && j.ProbeWaits >= 0 && j.RecoveryWaits >= 0
+	return j.PreflightIndex >= 0 && j.PreflightIndex <= n && j.CredentialCheckIndex >= 0 && j.CredentialCheckIndex <= n && j.ProbeFailures >= 0 && j.ProbeWaits >= 0 && j.RecoveryWaits >= 0 && j.ReadFailures >= 0
 }
 
 // requestCancellation needs only the current operation, never the expected
@@ -553,6 +698,7 @@ func markCancelling(saved *journal) *journal {
 	saved.Cancelling = true
 	saved.Failure = ""
 	saved.ProbeWaits = 0
+	saved.answered()
 	saved.Status.Blockers = []string{}
 	saved.Status.Phase = "cancelling"
 	saved.Status.Verified = false
@@ -583,12 +729,16 @@ func (c *Controller) advanceCancellation(ctx context.Context, req *v1.CephxMount
 		return &saved.Status, nil
 	}
 	before := snapshotPhases(saved)
-	if err := c.cancelStep(ctx, saved); err != nil {
+	saved.dropUnreadNote()
+	err := c.cancelStep(ctx, saved)
+	switch {
+	case c.readAgain(ctx, saved, err):
+		// Nothing is known to be wrong: the next step reads again.
+	case err != nil:
 		saved.Status.Blockers = []string{err.Error()}
 		c.log.WarnContext(ctx, "Mount maintenance cancellation blocked; nodes may remain cordoned", "operation_id", saved.Status.OperationID, "reason", err.Error())
 	}
-	c.logTransitions(ctx, saved, before)
-	return c.save(ctx, cm, saved)
+	return c.saveStep(ctx, cm, saved, before)
 }
 
 func (c *Controller) resumeMaintenance(ctx context.Context, req *v1.CephxMountMaintenanceRequest, cm *corev1.ConfigMap, saved *journal) (*cephx.MountMaintenance, error) {
@@ -602,6 +752,7 @@ func (c *Controller) resumeMaintenance(ctx context.Context, req *v1.CephxMountMa
 	saved.ProbeFailures = 0
 	saved.ProbeWaits = 0
 	saved.RecoveryWaits = 0
+	saved.answered()
 	c.log.InfoContext(ctx, "Mount maintenance resumed", "operation_id", saved.Status.OperationID, "phase", saved.Status.Phase)
 	for n := range saved.Nodes {
 		if !saved.Nodes[n].StartedAt.IsZero() {
@@ -622,6 +773,9 @@ func (c *Controller) refreshCompletedInventory(ctx context.Context, req *v1.Ceph
 	current, known := live.fingerprintAt(saved.FingerprintVersion)
 	if !known {
 		return live, false, nil // kept, with the format blocker
+	}
+	if live.unread != nil {
+		return live, false, nil // kept, with the blocker of what could not be read
 	}
 	if current == saved.Fingerprint {
 		recovered, err := c.workloadsRecovered(ctx, saved, live.pods)

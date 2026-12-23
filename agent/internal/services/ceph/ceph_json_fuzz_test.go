@@ -330,16 +330,17 @@ func FuzzReplayDescription(f *testing.F) {
 	})
 }
 
-// FuzzMirrorDaemonReplies: the service dump, the mgr dump and a monitor's
-// sessions are read into daemon clients or refused, whatever they hold: every
+// FuzzMirrorDaemonReplies: the service dump, the daemons' status, the mgr dump
+// and a monitor's sessions are read into daemon clients or refused, whatever they hold: every
 // client has a kind, and a manager client an address. (A client with neither
 // id nor address matches no consumer: consumers.go requires a non-zero id.)
 func FuzzMirrorDaemonReplies(f *testing.F) {
 	addFramed(f, commonSeeds...)
 	addFramed(f,
-		`{"services":{"rbd-mirror":{"daemons":{"summary":"","4151":{"gid":4151,"addr":"10.0.0.1:0/1","metadata":{"instance_id":"4151"},"task_status":{"pool":{"instance_id":"4200"}}}}}}}`,
+		`{"services":{"rbd-mirror":{"daemons":{"summary":"","4151":{"gid":4151,"addr":"10.0.0.1:0/1","metadata":{"instance_id":"4151"}}}}}}`,
 		`{"services":{"rbd-mirror":{"daemons":{"4151":{"gid":null,"addr":null}}}}}`,
-		`{"services":{"rbd-mirror":{"daemons":{"x":{"metadata":{"instance_id":"x"},"task_status":{"p":{"instance_id":null},"q":{"instance_id":"0"}}}}}}}`,
+		`{"services":{"rbd-mirror":{"daemons":{"x":{"metadata":{"instance_id":"x"}}}}}}`,
+		`{"rbd-mirror":{"4151":{"status":{"json":"{\"1\":{\"instance_id\":\"4200\"},\"2\":{\"instance_id\":null},\"3\":{\"instance_id\":\"0\"}}"}}}}`,
 		`{"active_clients":[{"addrvec":[{"addr":"10.0.0.2:6800","nonce":1}]},{"addrvec":null},{"addrvec":[{"addr":""}]}]}`,
 		`[{"entity_name":"client.rbd-mirror.a","global_id":4300,"addrs":{"addrvec":[{"addr":"10.0.0.3:0","nonce":7}]}},{"entity_name":"client.admin"}]`,
 		`{"sessions":[{"entity_name":"mgr.x","global_id":null}]}`,
@@ -352,6 +353,10 @@ func FuzzMirrorDaemonReplies(f *testing.F) {
 	f.Fuzz(func(t *testing.T, raw []byte) {
 		if out, err := serviceMirrorDaemons(raw); err == nil {
 			kinds(t, out)
+		}
+		for _, c := range poolReplayers(raw) {
+			require.Equal(t, cephcontract.DaemonKindRBDMirror, c.Kind)
+			require.NotZero(t, c.GlobalID)
 		}
 		if out, err := mgrClients(raw); err == nil {
 			kinds(t, out)

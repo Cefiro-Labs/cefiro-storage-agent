@@ -235,8 +235,8 @@ var storageAllowlistSources = func() (out []struct{ kind, classKind, content str
 // kind keeps the entries published for it, with the bound contents
 // (keepCutStorageObjects). The classes are published per class kind: one
 // whose listing did not complete (listed) keeps the classes published for
-// it, since they only decide whether a claim's watch event queues a scan
-// (knownNonCephClaim).
+// it, since they only decide a claim's watch event (claimBacking). The snapshot
+// contents, which decide a snapshot whose class is gone, go the same way.
 func (d *EventBasedCephDiscoverer) publishStorageScope(objects map[string]map[string]string, classes map[string]bool, listed, cut map[string]bool) {
 	d.updateScope(func(s *scanScope) {
 		s.storageObjects = keepCutStorageObjects(objects, s.storageObjects, cut)
@@ -282,13 +282,15 @@ func keepCutStorageObjects(objects, prev map[string]map[string]string, cut map[s
 func nextStorageClasses(prev, classes map[string]bool, listed map[string]bool) map[string]bool {
 	next := make(map[string]bool)
 	for _, src := range storageAllowlistSources {
-		from := classes
-		if !listed[src.classKind] {
-			from = prev
-		}
-		for key, ceph := range from {
-			if kind, _, _ := strings.Cut(key, "/"); kind == src.classKind {
-				next[key] = ceph
+		for _, decider := range []string{src.classKind, src.content} {
+			from := classes
+			if !listed[decider] {
+				from = prev
+			}
+			for key, ceph := range from {
+				if kind, _, _ := strings.Cut(key, "/"); kind == decider {
+					next[key] = ceph
+				}
 			}
 		}
 	}

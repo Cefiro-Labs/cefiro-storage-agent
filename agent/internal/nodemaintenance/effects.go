@@ -55,7 +55,7 @@ func (c *Controller) cordonStep(ctx context.Context, j *journal) error {
 	}
 	live, err := c.kube.CoreV1().Nodes().Get(ctx, node.Name, metav1.GetOptions{})
 	if err != nil {
-		return fmt.Errorf("node %s cannot be read: %s", node.Name, serverMessage(err))
+		return unread(err, fmt.Sprintf("node %s cannot be read: %s", node.Name, serverMessage(err)))
 	}
 	if string(live.UID) != node.UID {
 		return fmt.Errorf("node %s is not the planned node: its UID changed", node.Name)
@@ -105,7 +105,7 @@ func (c *Controller) fence(ctx context.Context, j *journal) (*corev1.Node, error
 	node := j.Status.Node
 	live, err := c.kube.CoreV1().Nodes().Get(ctx, node.Name, metav1.GetOptions{})
 	if err != nil {
-		return nil, fmt.Errorf("node %s cannot be read: %s", node.Name, serverMessage(err))
+		return nil, unread(err, fmt.Sprintf("node %s cannot be read: %s", node.Name, serverMessage(err)))
 	}
 	if string(live.UID) != node.UID || live.Annotations[nodemaint.MarkerAnnotation] != j.Status.OperationID || !live.Spec.Unschedulable {
 		return nil, fmt.Errorf("node %s lost its maintenance cordon or was replaced; cancel the operation and plan again", node.Name)
@@ -152,9 +152,9 @@ func (c *Controller) drainStep(ctx context.Context, j *journal) error {
 	}
 	previous := j.Status.Drain.Deferred
 	group, candidates := c.drainCandidates(remaining, previous)
-	accepted, deferred, err := c.evictBatch(ctx, j, candidates)
+	tried, accepted, deferred, err := c.evictBatch(ctx, j, candidates)
 	j.Status.Drain = c.drainStatus(j, remaining, terminating, group)
-	j.Status.Drain.Deferred = carryDeferrals(previous, deferred, remaining, candidates)
+	j.Status.Drain.Deferred = carryDeferrals(previous, deferred, remaining, tried)
 	deferred = j.Status.Drain.Deferred
 	if err != nil {
 		return err
@@ -245,12 +245,9 @@ func (c *Controller) drainCandidates(remaining []podInfo, deferred []nodemaint.D
 // carryDeferrals is the deferrals after a step: those of the round's earlier steps whose pod is still on the node and
 // was not tried now (oldest first), then the ones this step produced. A pod tried again that no budget refused this
 // time leaves the list.
-func carryDeferrals(previous, now []nodemaint.Deferral, remaining, candidates []podInfo) []nodemaint.Deferral {
+func carryDeferrals(previous, now []nodemaint.Deferral, remaining, evicted []podInfo) []nodemaint.Deferral {
 	tried := map[string]bool{}
-	for i, p := range candidates {
-		if i >= nodemaint.MaxEvictionsPerStep {
-			break
-		}
+	for _, p := range evicted {
 		tried[p.key()] = true
 	}
 	onNode := map[string]bool{}
@@ -269,13 +266,18 @@ func carryDeferrals(previous, now []nodemaint.Deferral, remaining, candidates []
 // evictBatch sends at most MaxEvictionsPerStep evictions, each with its pod's
 // UID as precondition (criterion 14): a 429 defers the pod, a 409 is
 // re-observed by the next step, and any other failure stops the step without a
-// forced deletion.
-func (c *Controller) evictBatch(ctx context.Context, j *journal, candidates []podInfo) (accepted int, deferred []nodemaint.Deferral, err error) {
+// forced deletion. tried is the candidates it sent one for: with no time left
+// for another, the next step goes on with the rest.
+func (c *Controller) evictBatch(ctx context.Context, j *journal, candidates []podInfo) (tried []podInfo, accepted int, deferred []nodemaint.Deferral, err error) {
 	node := j.Status.Node
-	for i, p := range candidates {
-		if i >= nodemaint.MaxEvictionsPerStep {
+	if err := roomForEffect(ctx); err != nil {
+		return nil, 0, nil, err
+	}
+	for _, p := range candidates[:min(len(candidates), nodemaint.MaxEvictionsPerStep)] {
+		if roomForEffect(ctx) != nil {
 			break
 		}
+		tried = append(tried, p)
 		uid := p.uid
 		evictErr := c.kube.PolicyV1().Evictions(p.ns).Evict(ctx, &policyv1.Eviction{
 			ObjectMeta:    metav1.ObjectMeta{Name: p.name, Namespace: p.ns},
@@ -300,10 +302,10 @@ func (c *Controller) evictBatch(ctx context.Context, j *journal, candidates []po
 			c.log.InfoContext(ctx, "Node maintenance eviction refused by its UID precondition; re-observing", "operation_id", j.Status.OperationID, "node", node.Name, "pod", p.key(), "pod_uid", string(uid))
 		default:
 			c.log.WarnContext(ctx, "Node maintenance eviction not confirmed", "operation_id", j.Status.OperationID, "node", node.Name, "pod", p.key(), "error", evictErr)
-			return accepted, deferred, fmt.Errorf("eviction of %s was not confirmed; no forced deletion attempted (the API server answered: %s)", p.key(), serverMessage(evictErr))
+			return tried, accepted, deferred, fmt.Errorf("eviction of %s was not confirmed; no forced deletion attempted (the API server answered: %s)", p.key(), serverMessage(evictErr))
 		}
 	}
-	return accepted, deferred, nil
+	return tried, accepted, deferred, nil
 }
 
 func (c *Controller) drainStatus(j *journal, remaining []podInfo, terminating, group int) *nodemaint.Drain {
@@ -317,8 +319,14 @@ func (c *Controller) drainStatus(j *journal, remaining []podInfo, terminating, g
 	return d
 }
 
+// budgetReadTimeout bounds the read of a deferred pod's budgets, which only
+// names them, so that it never uses up the step's time.
+const budgetReadTimeout = 5 * time.Second
+
 // budgetOf names the disruption budget(s) covering the pod, for a deferral.
 func (c *Controller) budgetOf(ctx context.Context, p *podInfo) string {
+	ctx, cancel := context.WithTimeout(ctx, budgetReadTimeout)
+	defer cancel()
 	l, err := c.kube.PolicyV1().PodDisruptionBudgets(p.ns).List(ctx, metav1.ListOptions{})
 	if err != nil {
 		return ""
@@ -528,7 +536,7 @@ func (c *Controller) restoreStep(ctx context.Context, j *journal) error {
 		c.log.InfoContext(ctx, "Node maintenance restore skipped a deleted node", "operation_id", j.Status.OperationID, "node", node.Name)
 		return c.restored(ctx, j)
 	case err != nil:
-		return fmt.Errorf("node %s cannot be read: %s; the node may remain cordoned", node.Name, serverMessage(err))
+		return unread(err, fmt.Sprintf("node %s cannot be read: %s; the node may remain cordoned", node.Name, serverMessage(err)))
 	case string(live.UID) != node.UID:
 		c.log.WarnContext(ctx, "Node maintenance restore skipped a replaced node", "operation_id", j.Status.OperationID, "node", node.Name, "planned_uid", node.UID, "live_uid", string(live.UID))
 		return c.restored(ctx, j)
@@ -538,7 +546,11 @@ func (c *Controller) restoreStep(ctx context.Context, j *journal) error {
 		return c.restored(ctx, j)
 	}
 	noteReboot(j, live)
-	if err := c.patchCordon(ctx, j, live, true); err != nil {
+	err = c.patchCordon(ctx, j, live, true)
+	if !unanswered(err) {
+		j.Waits = 0 // every read answered: a new row of unanswered ones starts
+	}
+	if err != nil {
 		if errors.Is(err, errNodeChanged) {
 			j.Status.Message = "Node changed while its scheduling was restored; reading it again"
 			return nil
@@ -582,7 +594,7 @@ func (c *Controller) recoverStep(ctx context.Context, j *journal) error {
 	case apierrors.IsNotFound(err):
 		missing = append(missing, fmt.Sprintf("node %s does not exist", node.Name))
 	case err != nil:
-		return fmt.Errorf("node %s cannot be read: %s", node.Name, serverMessage(err))
+		return unread(err, fmt.Sprintf("node %s cannot be read: %s", node.Name, serverMessage(err)))
 	case !nodeReady(live):
 		missing = append(missing, fmt.Sprintf("node %s is not Ready", node.Name))
 	}

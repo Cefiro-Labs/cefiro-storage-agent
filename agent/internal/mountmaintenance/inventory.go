@@ -1,8 +1,10 @@
 package mountmaintenance
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"regexp"
 	"slices"
@@ -38,6 +40,9 @@ type inventory struct {
 	// included, so volumes sharing a credential cost one GET.
 	boundClaims map[string]claimRecord
 	secrets     map[string]secretRead
+	// unread is the first read that did not answer behind a blocker: a plan
+	// shows the blocker, and a step reads again (criterion 47).
+	unread error
 	// identities and credentials are what the fingerprint covers, kept to
 	// compute it in a journal's own format.
 	identities  []nodeIdentity
@@ -165,7 +170,7 @@ func boundedList[T any](ctx context.Context, limit int, get func(metav1.ListOpti
 	}, func(page *listPage[T]) error {
 		out = append(out, page.items...)
 		if len(out) > limit {
-			return fmt.Errorf("inventory limit exceeded")
+			return errInventoryLimit
 		}
 		return nil
 	})
@@ -174,6 +179,10 @@ func boundedList[T any](ctx context.Context, limit int, get func(metav1.ListOpti
 	}
 	return out, nil
 }
+
+// errInventoryLimit is a list longer than its bound: it was read, and reading
+// it again changes nothing.
+var errInventoryLimit = errors.New("inventory limit exceeded")
 
 // listPage is one projected page of a boundedList.
 type listPage[T any] struct {
@@ -358,10 +367,14 @@ func compatibleCSIImage(running string) bool {
 	return true
 }
 
+// cephReadTimeout bounds the inventory's one Ceph read: a new connection and
+// two queries, which a busy cluster may take many seconds to answer.
+const cephReadTimeout = 20 * time.Second
+
 func (c *Controller) inspectCluster(ctx context.Context, req *v1.CephxMountMaintenanceRequest, i *inventory) error {
 	cluster, err := c.dynamic.Resource(clusterGVR).Namespace(req.Namespace).Get(ctx, req.ClusterName, metav1.GetOptions{})
 	if err != nil {
-		return fmt.Errorf("live CephCluster unavailable")
+		return unread(err, "live CephCluster unavailable")
 	}
 	generation, _, _ := unstructured.NestedInt64(cluster.Object, "status", "cephx", "csi", "keyGeneration")
 	requested, _, _ := unstructured.NestedInt64(cluster.Object, "spec", "security", "cephx", "csi", "keyGeneration")
@@ -372,9 +385,18 @@ func (c *Controller) inspectCluster(ctx context.Context, req *v1.CephxMountMaint
 	if c.inspector == nil {
 		return fmt.Errorf("ceph health verification unavailable")
 	}
-	raw, err := c.inspector.InspectCephx(ctx, req.Namespace)
+	// Monitors that do not answer take only part of the action's time: a
+	// cancellation, which needs no Ceph, waits for its turn meanwhile.
+	inspectCtx, cancel := context.WithTimeout(ctx, cephReadTimeout)
+	defer cancel()
+	raw, err := c.inspector.InspectCephx(inspectCtx, req.Namespace)
 	if err != nil {
-		return fmt.Errorf("ceph health and key verification unavailable")
+		const unavailable = "ceph health and key verification unavailable"
+		var answered interface{ CephAnswered() bool }
+		if errors.As(err, &answered) && answered.CephAnswered() {
+			return errors.New(unavailable)
+		}
+		return &readError{message: unavailable, cause: err}
 	}
 	inspectCSIKeys(raw, req.Generation, i)
 	return nil
@@ -417,8 +439,12 @@ func currentCSIIdentities(keys cephx.Inventory, generation int64) bool {
 
 func (c *Controller) inventoryNodes(ctx context.Context, i *inventory, operation string) ([]nodeIdentity, error) {
 	nodes, err := c.listNodes(ctx)
-	if err != nil || len(nodes) == 0 {
-		return nil, fmt.Errorf("complete node inventory unavailable (maximum 256 nodes)")
+	const unavailable = "complete node inventory unavailable (maximum 256 nodes)"
+	if err != nil {
+		return nil, unread(err, unavailable)
+	}
+	if len(nodes) == 0 {
+		return nil, errors.New(unavailable)
 	}
 	slices.SortFunc(nodes, func(a, b corev1.Node) int { return strings.Compare(a.Name, b.Name) })
 	identities := []nodeIdentity{}
@@ -463,7 +489,7 @@ func (c *Controller) inventoryVolumes(ctx context.Context, req *v1.CephxMountMai
 		return l.Items, l.Continue, nil
 	})
 	if err != nil {
-		return nil, fmt.Errorf("complete volume inventory unavailable (maximum 5000 volumes)")
+		return nil, unread(err, "complete volume inventory unavailable (maximum 5000 volumes)")
 	}
 	slices.SortFunc(pvs, func(a, b corev1.PersistentVolume) int { return strings.Compare(a.Name, b.Name) })
 	if slices.ContainsFunc(pvs, cephCSIVolume) {
@@ -539,7 +565,7 @@ func (c *Controller) listClaims(ctx context.Context, i *inventory) error {
 		return records, l.Continue, nil
 	})
 	if err != nil {
-		return fmt.Errorf("complete claim inventory unavailable (maximum 10000 claims)")
+		return unread(err, "complete claim inventory unavailable (maximum 10000 claims)")
 	}
 	i.boundClaims = make(map[string]claimRecord, len(claims))
 	for _, claim := range claims {
@@ -582,6 +608,13 @@ func (c *Controller) inspectVolumeCredentials(ctx context.Context, req *v1.Cephx
 				" that the agent may not read: add " + ref.Name + " to rbac.extraSecretNames in the agent Helm release (or set rbac.readAllSecrets=true)")
 			continue
 		}
+		if e != nil {
+			if read := unread(e, cephVolumeLabel+pv.Name+" references CSI Secret "+ref.Namespace+"/"+ref.Name+" that could not be read"); unanswered(read) {
+				i.block(read.Error())
+				i.unread = cmp.Or(i.unread, read)
+				continue
+			}
+		}
 		if e != nil || string(secret.Data["userID"]) != expected || len(secret.Data["userKey"]) == 0 {
 			i.block(cephVolumeLabel + pv.Name + " does not reference the current CSI node identity")
 			continue
@@ -621,7 +654,7 @@ func (c *Controller) inventoryWorkloads(ctx context.Context, req *v1.CephxMountM
 		return podRecords(l.Items), l.Continue, nil
 	})
 	if err != nil {
-		return fmt.Errorf("complete workload inventory unavailable (maximum 10000 pods)")
+		return unread(err, "complete workload inventory unavailable (maximum 10000 pods)")
 	}
 	slices.SortFunc(i.pods, func(a, b podRecord) int { return strings.Compare(a.key, b.key) })
 	ownerMap := map[types.UID]ownerState{}
@@ -695,12 +728,18 @@ func (c *Controller) inspectReturningConsumers(ctx context.Context, req *v1.Ceph
 	// Reads younger than controllerCheckReuse stay, those of owners this
 	// inventory does not list (another CephCluster's) included.
 	checked := map[types.UID]time.Time{}
+	c.mu.Lock()
 	for uid, at := range c.controllersChecked {
 		if now.Sub(at) < controllerCheckReuse {
 			checked[uid] = at
 		}
 	}
-	defer func() { c.controllersChecked = checked }()
+	c.mu.Unlock()
+	defer func() {
+		c.mu.Lock()
+		c.controllersChecked = checked
+		c.mu.Unlock()
+	}()
 	for n := range i.pods {
 		pod := &i.pods[n]
 		if !usesClaims(pod, i.claims) || terminalPod(pod) {

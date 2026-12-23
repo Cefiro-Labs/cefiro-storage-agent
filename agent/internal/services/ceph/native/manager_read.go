@@ -105,11 +105,7 @@ func (c *cephRadosClient) managerCommand(ctx context.Context, args []byte, mutat
 	if mutation {
 		select {
 		case nativeOperationSlots <- struct{}{}:
-			metrics.SetCephNativeSlotsInUse(metrics.CephNativeSlotOperation, len(nativeOperationSlots))
-			releaseSlot = func() {
-				<-nativeOperationSlots
-				metrics.SetCephNativeSlotsInUse(metrics.CephNativeSlotOperation, len(nativeOperationSlots))
-			}
+			releaseSlot = func() { <-nativeOperationSlots }
 		default:
 			c.managerBusy.Store(false)
 			c.connMu.RUnlock()

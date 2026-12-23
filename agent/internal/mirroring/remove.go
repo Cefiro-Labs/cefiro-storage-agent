@@ -2,6 +2,7 @@ package mirroring
 
 import (
 	"context"
+	"errors"
 
 	v1 "github.com/Cefiro-Labs/cefiro-storage-agent/protocol/api/v1"
 	"github.com/Cefiro-Labs/cefiro-storage-agent/protocol/mirroring"
@@ -62,7 +63,13 @@ func (e *Executor) remove(ctx context.Context, req *v1.MirrorPeeringRequest) *v1
 
 	res := mirroring.PeeringResult{Action: action, PairingID: id, SecretName: name, SecretUID: req.GetSecretUid()}
 	// 1. Rook stops declaring the peer.
-	if response := e.patchOrFail(ctx, ns, p, res, func(p poolState) ([]byte, error) { return removeSecretNamePatch(p, name) }); response != nil {
+	changed := errors.New("the pool's Cefiro annotation for this source changed")
+	if response := e.patchOrFail(ctx, ns, p, res, func(p poolState) ([]byte, error) {
+		if p.Annotations[mirroring.PeerAnnotation(req.GetSourceFsid())] != recorded {
+			return nil, changed
+		}
+		return removeSecretNamePatch(p, name)
+	}); response != nil {
 		return response
 	}
 	res.Applied = true // the pool no longer declares the peer
@@ -82,7 +89,12 @@ func (e *Executor) remove(ctx context.Context, req *v1.MirrorPeeringRequest) *v1
 	if refusal != nil {
 		return failed(res, "The peer is removed, but the pool could not be read again to drop Cefiro's annotation; send the unpairing again")
 	}
-	if response := e.patchOrFail(ctx, ns, p, res, func(p poolState) ([]byte, error) { return removeAnnotationPatch(p, req.GetSourceFsid()) }); response != nil {
+	if response := e.patchOrFail(ctx, ns, p, res, func(p poolState) ([]byte, error) {
+		if now, ok := p.Annotations[mirroring.PeerAnnotation(req.GetSourceFsid())]; ok && now != recorded {
+			return nil, changed
+		}
+		return removeAnnotationPatch(p, req.GetSourceFsid())
+	}); response != nil {
 		return response
 	}
 	e.log.Info("mirror peering: removed", "pairing_id", id, "secret", name)
@@ -92,14 +104,11 @@ func (e *Executor) remove(ctx context.Context, req *v1.MirrorPeeringRequest) *v1
 // patchOrFail sends one of remove's pool patches; nil when it was applied or
 // there was nothing to change.
 func (e *Executor) patchOrFail(ctx context.Context, ns string, p poolState, res mirroring.PeeringResult, build func(poolState) ([]byte, error)) *v1.MirrorPeeringResponse {
-	patch, err := build(p)
-	if err == nil && patch != nil {
-		err = e.patchPool(ctx, ns, p.Name, patch)
-	}
+	err := e.patchLivePool(ctx, ns, p, build)
 	switch {
 	case err == nil:
 		return nil
-	case refusedByServer(err):
+	case notApplied(err):
 		return outcome(res, "The pool patch was refused: "+reason(err), !res.PeerRemoved && res.LeftSecret == "")
 	default:
 		return failed(res, "The outcome of patching the pool is unknown; send the unpairing again")

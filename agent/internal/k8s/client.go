@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"os"
 
 	"k8s.io/client-go/rest"
 )
@@ -23,6 +24,7 @@ const (
 // GetK8sRestConfig obtains the Kubernetes REST configuration. The agent runs
 // in the cluster it monitors, so the in-cluster configuration is the only one.
 func GetK8sRestConfig(logger *slog.Logger) (*rest.Config, error) {
+	noticeLostConnections()
 	return getK8sRestConfig(logger, rest.InClusterConfig)
 }
 
@@ -38,6 +40,20 @@ func getK8sRestConfig(logger *slog.Logger, load func() (*rest.Config, error)) (*
 	restCfg.Wrap(func(rt http.RoundTripper) http.RoundTripper { return singleAttemptWrites{next: rt} })
 	restCfg.Wrap(func(rt http.RoundTripper) http.RoundTripper { return refuseRedirects{next: rt} })
 	return restCfg, nil
+}
+
+// noticeLostConnections makes every client find out in 20 s, not in the
+// Kubernetes libraries' 45 s, that its HTTP/2 connection to the API server is
+// gone (a node or a load balancer that disappeared): a ping after 10 s without
+// a frame, answered within 10 s. All requests share that connection, and a
+// maintenance step has 35 s. The variables are the only way the libraries
+// have, and one the operator set stays.
+func noticeLostConnections() {
+	for _, name := range []string{"HTTP2_READ_IDLE_TIMEOUT_SECONDS", "HTTP2_PING_TIMEOUT_SECONDS"} {
+		if os.Getenv(name) == "" {
+			_ = os.Setenv(name, "10")
+		}
+	}
 }
 
 // refuseRedirects turns a redirect answer into an error, for every client

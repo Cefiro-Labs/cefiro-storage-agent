@@ -16,6 +16,7 @@ import (
 	agenterrors "github.com/Cefiro-Labs/cefiro-storage-agent/agent/internal/errors"
 	"github.com/Cefiro-Labs/cefiro-storage-agent/agent/internal/handlers"
 	"github.com/Cefiro-Labs/cefiro-storage-agent/agent/internal/utils/background"
+	"github.com/Cefiro-Labs/cefiro-storage-agent/protocol/agentwire"
 	v1 "github.com/Cefiro-Labs/cefiro-storage-agent/protocol/api/v1"
 	"github.com/Cefiro-Labs/cefiro-storage-agent/protocol/commandpolicy"
 )
@@ -80,12 +81,19 @@ const resultEnqueueTimeout = 30 * time.Second
 // refused for size (fitTransport keeps it below 16 MiB).
 const maxWaitingResultBytes = 64 << 20
 
-// admitWaiting reserves size bytes of the waiting budget; false when the
-// budget is spent by other waiting results.
-func (cp *CommandProcessor) admitWaiting(size int64) bool {
+// reservedResultBytes is the room past maxWaitingResultBytes that only short
+// answers use (up to ledgerResultLimit, as saturatedResult's are), so a budget
+// spent by large reads never loses the outcome of a mutation, nor turns the
+// answer of a small read, such as the capabilities, into a refusal. The queue
+// behind it holds a few hundred of them at most.
+const reservedResultBytes = 8 << 20
+
+// admitWaiting reserves size bytes of the waiting budget; false when other
+// waiting results already hold too much of limit.
+func (cp *CommandProcessor) admitWaiting(size, limit int64) bool {
 	cp.waitingMu.Lock()
 	defer cp.waitingMu.Unlock()
-	if cp.waitingBytes > 0 && cp.waitingBytes+size > maxWaitingResultBytes {
+	if cp.waitingBytes > 0 && cp.waitingBytes+size > limit {
 		return false
 	}
 	cp.waitingBytes += size
@@ -98,6 +106,24 @@ func (cp *CommandProcessor) releaseWaiting(size int64) {
 	cp.waitingMu.Unlock()
 }
 
+// saturatedResult is what a command answers when the waiting results leave no
+// room for its own: a mutation keeps its outcome in the bounded form the ledger
+// keeps (compactLedgerResult), and a read, which changed nothing and can be
+// repeated, answers that the agent is busy instead of leaving the API to wait
+// out its deadline.
+func saturatedResult(cmd *v1.Command, result *v1.CommandResult) *v1.CommandResult {
+	if commandNeedsDedup(cmd) {
+		return compactLedgerResult(result)
+	}
+	return handlers.ErrorResult(result.GetCommandId(), fmt.Sprintf(agentwire.AgentBusyPrefix+"results already waiting to be sent hold %d MiB; try again", maxWaitingResultBytes>>20))
+}
+
+// deliverySize is the wire size of result with this delivery's metadata.
+func deliverySize(received receivedCommand, result *v1.CommandResult, resultSize int) int64 {
+	return int64(resultSize + deliveryMetadataSize(received.cmd.GetResultDeliveryId(), received.cmd.GetResultDeadlineUnixMilli()) -
+		deliveryMetadataSize(result.GetResultDeliveryId(), result.GetResultDeadlineUnixMilli()))
+}
+
 // sendCommandResult transfers a completed result to the delivery lane. Reserve
 // its wire size before cloning it with this attempt's delivery metadata.
 func (cp *CommandProcessor) sendCommandResult(received receivedCommand, result *v1.CommandResult) error {
@@ -105,11 +131,19 @@ func (cp *CommandProcessor) sendCommandResult(received receivedCommand, result *
 		return fmt.Errorf("result channel not available")
 	}
 	result, resultSize := fitTransport(result)
-	size := int64(resultSize + deliveryMetadataSize(received.cmd.GetResultDeliveryId(), received.cmd.GetResultDeadlineUnixMilli()) -
-		deliveryMetadataSize(result.GetResultDeliveryId(), result.GetResultDeadlineUnixMilli()))
-	if !cp.admitWaiting(size) {
+	size := deliverySize(received, result, resultSize)
+	limit := int64(maxWaitingResultBytes)
+	if size <= ledgerResultLimit {
+		limit += reservedResultBytes
+	}
+	if !cp.admitWaiting(size, limit) {
 		metrics.CountDrop(metrics.DropCommand, "result_queue_saturated")
-		return fmt.Errorf("result channel saturated, dropping result: results already waiting hold %d MiB", maxWaitingResultBytes>>20)
+		cp.logger.Warn("Results already waiting leave no room for this one; answering without its output", "command_id", received.cmd.GetId(), "result_bytes", size)
+		result = saturatedResult(received.cmd, result)
+		size = deliverySize(received, result, proto.Size(result))
+		if !cp.admitWaiting(size, maxWaitingResultBytes+reservedResultBytes) {
+			return fmt.Errorf("result channel saturated, dropping result: results already waiting hold %d MiB", (maxWaitingResultBytes+reservedResultBytes)>>20)
+		}
 	}
 	out := withResultDelivery(received, result)
 	out.releaseBudget = func() { cp.releaseWaiting(size) }
@@ -251,7 +285,7 @@ func (cp *CommandProcessor) processCommandReleasing(received receivedCommand, re
 		return
 	}
 	started := time.Now()
-	result := cp.runCommand(received)
+	result := cp.runCommand(received, release)
 	cp.recordCommand(cmd, result, time.Since(started))
 	release()
 	if result != nil {
@@ -293,8 +327,9 @@ func commandOutcome(result *v1.CommandResult) string {
 }
 
 // runCommand returns the result to send for a received command, or nil when
-// there is none.
-func (cp *CommandProcessor) runCommand(received receivedCommand) *v1.CommandResult {
+// there is none. It calls release early for a duplicate that only waits for the
+// first delivery: a wait runs nothing, so it must not hold a processor slot.
+func (cp *CommandProcessor) runCommand(received receivedCommand, release func()) *v1.CommandResult {
 	cmd := received.cmd
 	if resultDeadlinePassed(received, time.Now()) {
 		// The API stopped waiting, so nothing may start now. A read's result
@@ -310,7 +345,7 @@ func (cp *CommandProcessor) runCommand(received receivedCommand) *v1.CommandResu
 	if !commandNeedsDedup(cmd) {
 		return dispatch()
 	}
-	return cp.ledger.run(cp.run.get(), cmd, dispatch)
+	return cp.ledger.run(cp.run.get(), cmd, release, dispatch)
 }
 
 // resultDeadlinePassedMessage answers a command that reached its start after

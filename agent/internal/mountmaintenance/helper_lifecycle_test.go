@@ -215,6 +215,43 @@ func TestFailedOrExpiredProbeIsReplacedWithinBoundedRetries(t *testing.T) {
 	}
 }
 
+// The last attempt names its failure although the probe's deletion cannot be
+// read: the count is not lost, so no fourth probe is created.
+func TestTheLastProbeFailureIsReportedWhenItsDeletionCannotBeRead(t *testing.T) {
+	c, k, j, node := helperFixture(t)
+	ctx := context.Background()
+	for range 2 {
+		_, err := c.probe(ctx, j, node)
+		require.NoError(t, err)
+	}
+	pod, err := k.CoreV1().Pods("agent").Get(ctx, j.ProbeName, metav1.GetOptions{})
+	require.NoError(t, err)
+	pod.UID, pod.Status.Phase = "probe-3", corev1.PodFailed
+	_, err = k.CoreV1().Pods("agent").Update(ctx, pod, metav1.UpdateOptions{})
+	require.NoError(t, err)
+	j.ProbeFailures = probeAttempts - 1
+	reads, answer := 0, error(apierrors.NewServiceUnavailable("unavailable"))
+	k.PrependReactor("get", "pods", func(a ktesting.Action) (bool, runtime.Object, error) {
+		if get, ok := a.(ktesting.GetAction); !ok || get.GetName() != pod.Name {
+			return false, nil, nil
+		}
+		reads++
+		return reads > 1 && answer != nil, nil, answer // the deletion's own read
+	})
+	_, err = c.probe(ctx, j, node)
+	require.False(t, unanswered(err), "%v", err)
+	require.ErrorContains(t, err, fmt.Sprintf("failed %d times", probeAttempts))
+	require.True(t, j.ProbeDiscard)
+
+	// Resume deletes that probe before it creates another one.
+	answer, j.ProbeFailures = nil, 0
+	_, err = c.probe(ctx, j, node)
+	require.NoError(t, err)
+	require.Equal(t, pod.Name, j.ProbeName)
+	_, err = k.CoreV1().Pods("agent").Get(ctx, pod.Name, metav1.GetOptions{})
+	require.True(t, apierrors.IsNotFound(err))
+}
+
 // A successful probe ends the failure streak of its node.
 func TestSuccessfulProbeResetsFailureCountAndResumeRetries(t *testing.T) {
 	c, _, j, node := helperFixture(t)

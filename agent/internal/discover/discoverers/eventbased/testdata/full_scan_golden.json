@@ -367,8 +367,10 @@
       "StorageClass/ceph-rbd": true,
       "StorageClass/local-path": false,
       "VolumeGroupSnapshotClass/ceph-group": true,
+      "VolumeGroupSnapshotContent/groupcontent-1": false,
       "VolumeSnapshotClass/ceph-snap": true,
-      "VolumeSnapshotClass/ebs-snap": false
+      "VolumeSnapshotClass/ebs-snap": false,
+      "VolumeSnapshotContent/snapcontent-1": false
     },
     "listings": {
       "/ConfigMap ns= label= field=metadata.name=rook-ceph-operator-config": "42",
@@ -668,7 +670,8 @@
       "StorageClass/ceph-rbd": true,
       "StorageClass/local-path": false,
       "VolumeSnapshotClass/ceph-snap": true,
-      "VolumeSnapshotClass/ebs-snap": false
+      "VolumeSnapshotClass/ebs-snap": false,
+      "VolumeSnapshotContent/snapcontent-1": false
     },
     "listings": {
       "/ConfigMap ns= label= field=metadata.name=rook-ceph-operator-config": "42",

@@ -11,8 +11,10 @@ import (
 	v1 "github.com/Cefiro-Labs/cefiro-storage-agent/protocol/api/v1"
 	"github.com/Cefiro-Labs/cefiro-storage-agent/protocol/cephx"
 	"github.com/stretchr/testify/require"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	ktesting "k8s.io/client-go/testing"
 )
 
@@ -145,9 +147,9 @@ func TestCancellationFailureStaysRecordedUntilCleanupIsConfirmed(t *testing.T) {
 	req.ExpectedResourceVersion = cm.ResourceVersion
 	_, err = c.Execute(ctx, req)
 	require.NoError(t, err)
-	// The node cannot be read (not "deleted": that leaves nothing to restore).
+	// The node may not be read (not "deleted": that leaves nothing to restore).
 	k.PrependReactor("get", "nodes", func(ktesting.Action) (bool, runtime.Object, error) {
-		return true, nil, errors.New("unavailable")
+		return true, nil, apierrors.NewForbidden(schema.GroupResource{Resource: "nodes"}, "node", nil)
 	})
 	req.Action = "step"
 	state, err := c.Execute(ctx, req)
@@ -163,7 +165,9 @@ func TestStatusAfterInventoryFailureKeepsJournalButRevokesVerification(t *testin
 	c, k, req := fixture(t)
 	ctx := context.Background()
 	start(t, c, req)
-	k.PrependReactor("list", "nodes", func(ktesting.Action) (bool, runtime.Object, error) { return true, nil, errors.New("unavailable") })
+	k.PrependReactor("list", "nodes", func(ktesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewForbidden(schema.GroupResource{Resource: "nodes"}, "", nil)
+	})
 	req.Action = "status"
 	state, err := c.Execute(ctx, req)
 	require.NoError(t, err)

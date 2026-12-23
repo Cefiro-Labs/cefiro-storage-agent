@@ -46,11 +46,12 @@ func retireProveCSI(ctx context.Context, rm kube.CommandResourceManager, gvk sch
 	connection := target
 	if gvk.Kind == "ClientProfile" {
 		ref, _, _ := unstructured.NestedString(target.Object, "spec", "cephConnectionRef", "name")
+		if ref == "" {
+			return fmt.Errorf("connection_unattributed: ClientProfile %s/%s names no CephConnection", target.GetNamespace(), target.GetName())
+		}
 		connectionGVK := schema.GroupVersionKind{Group: gvk.Group, Version: gvk.Version, Kind: "CephConnection"}
 		found, ok, err := retireGet(ctx, rm, connectionGVK, target.GetNamespace(), ref)
 		switch {
-		case ref == "":
-			return fmt.Errorf("connection_unattributed: ClientProfile %s/%s names no CephConnection", target.GetNamespace(), target.GetName())
 		case err != nil:
 			return fmt.Errorf("cannot read CephConnection %s/%s: %w", target.GetNamespace(), ref, err)
 		case !ok || found == nil:

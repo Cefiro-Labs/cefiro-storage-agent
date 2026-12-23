@@ -142,7 +142,7 @@ func (c *Controller) desiredReplicas(ctx context.Context, owner ownerState) (int
 	case apierrors.IsNotFound(err) || (err == nil && spec.uid != owner.UID):
 		return 0, nil
 	case err != nil:
-		return 0, fmt.Errorf("workload owner %s %s/%s cannot be read to verify its recovery", owner.Kind, owner.Namespace, owner.Name)
+		return 0, unread(err, fmt.Sprintf("workload owner %s %s/%s cannot be read to verify its recovery", owner.Kind, owner.Namespace, owner.Name))
 	case spec.replicas == nil:
 		return 1, nil // the API server defaults it to 1
 	}
@@ -152,6 +152,8 @@ func (c *Controller) desiredReplicas(ctx context.Context, owner ownerState) (int
 // logReducedOwner logs an owner counted as recovered below the Ready count
 // approved at start, once per operation, owner and desired count.
 func (c *Controller) logReducedOwner(ctx context.Context, j *journal, owner ownerState, ready, desired int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	if c.loggedOperation != j.Status.OperationID || c.loggedOwners == nil {
 		c.loggedOperation, c.loggedOwners = j.Status.OperationID, map[types.UID]int{}
 	}
@@ -164,7 +166,10 @@ func (c *Controller) logReducedOwner(ctx context.Context, j *journal, owner owne
 
 func (c *Controller) verifyCordon(ctx context.Context, j *journal, n cephx.MountNode) error {
 	live, err := c.kube.CoreV1().Nodes().Get(ctx, n.Name, metav1.GetOptions{})
-	if err != nil || string(live.UID) != n.UID || live.Status.NodeInfo.BootID != n.BootID || !nodeReady(*live) || !live.Spec.Unschedulable || live.Annotations[ownerAnnotation] != j.Status.OperationID {
+	if err != nil {
+		return unread(err, fmt.Sprintf("node %s cannot be read to verify its maintenance fence", n.Name))
+	}
+	if string(live.UID) != n.UID || live.Status.NodeInfo.BootID != n.BootID || !nodeReady(*live) || !live.Spec.Unschedulable || live.Annotations[ownerAnnotation] != j.Status.OperationID {
 		return fmt.Errorf("node %s lost its maintenance fence or boot identity", n.Name)
 	}
 	return nil
@@ -172,7 +177,10 @@ func (c *Controller) verifyCordon(ctx context.Context, j *journal, n cephx.Mount
 
 func (c *Controller) cordon(ctx context.Context, j *journal, n cephx.MountNode, restore bool) error {
 	live, err := c.kube.CoreV1().Nodes().Get(ctx, n.Name, metav1.GetOptions{})
-	if err != nil || string(live.UID) != n.UID {
+	if err != nil {
+		return unread(err, fmt.Sprintf("node %s identity cannot be verified", n.Name))
+	}
+	if string(live.UID) != n.UID {
 		return fmt.Errorf("node %s identity cannot be verified", n.Name)
 	}
 	owner := live.Annotations[ownerAnnotation]
@@ -201,7 +209,7 @@ func (c *Controller) cancelStep(ctx context.Context, j *journal) error {
 			continue // the planned node is gone, and our marker with it
 		}
 		if err != nil {
-			return fmt.Errorf("cannot verify node %s during cancellation", n.Name)
+			return unread(err, fmt.Sprintf("cannot verify node %s during cancellation", n.Name))
 		}
 		if string(live.UID) != n.UID {
 			// Another node object took the name: nothing of ours to restore,
@@ -467,6 +475,9 @@ func (c *Controller) evictWorkload(ctx context.Context, j *journal, node *cephx.
 	if owner == nil || !slices.ContainsFunc(j.Owners, func(o ownerState) bool { return o.UID == owner.UID }) {
 		return false, fmt.Errorf("workload ownership changed on node %s; review before further evictions", node.Name)
 	}
+	if err := roomForEffect(ctx, j); err != nil {
+		return false, err
+	}
 	uid := pod.uid
 	err := c.kube.PolicyV1().Evictions(pod.namespace).Evict(ctx, &policyv1.Eviction{ObjectMeta: metav1.ObjectMeta{Name: pod.name, Namespace: pod.namespace}, DeleteOptions: &metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &uid}}})
 	if apierrors.IsTooManyRequests(err) {
@@ -521,11 +532,7 @@ func serverErrorHint(err error) string {
 	if !errors.As(err, &status) || status.Status().Code < 500 || status.Status().Message == "" {
 		return ""
 	}
-	message := status.Status().Message
-	if len(message) > 256 {
-		message = message[:256]
-	}
-	return " (the API server answered: " + message + ")"
+	return " (the API server answered: " + truncate(status.Status().Message, 256) + ")"
 }
 
 // evictedWorkloadsTerminated reports whether every evicted pod is gone or
@@ -549,6 +556,9 @@ func evictedWorkloadsTerminated(nodes []nodeState, pods []podRecord) bool {
 }
 
 func (c *Controller) patchCordon(ctx context.Context, j *journal, n cephx.MountNode, live *corev1.Node, restore bool) error {
+	if err := roomForEffect(ctx, j); err != nil {
+		return err
+	}
 	annotations := live.Annotations
 	if annotations == nil {
 		annotations = map[string]string{}
@@ -561,19 +571,28 @@ func (c *Controller) patchCordon(ctx context.Context, j *journal, n cephx.MountN
 	}
 	patch, _ := json.Marshal([]map[string]any{{"op": "test", "path": "/metadata/uid", "value": n.UID}, {"op": "test", "path": "/metadata/resourceVersion", "value": live.ResourceVersion}, {"op": "add", "path": "/metadata/annotations", "value": annotations}, {"op": "add", "path": "/spec/unschedulable", "value": unschedulable}})
 	_, err := c.kube.CoreV1().Nodes().Patch(ctx, n.Name, types.JSONPatchType, patch, metav1.PatchOptions{FieldManager: fieldManager})
-	if (apierrors.IsInvalid(err) || apierrors.IsConflict(err)) && c.nodeChangedSince(ctx, n.Name, live.ResourceVersion) {
-		// The patch is all-or-nothing: its test refused it because another
-		// writer changed the node after it was read.
-		c.log.InfoContext(ctx, "Mount maintenance node patch refused by a concurrent node update; re-observing", "operation_id", j.Status.OperationID, "node", n.Name, "restore", restore, "error", err)
-		return errNodeChanged
+	if apierrors.IsInvalid(err) || apierrors.IsConflict(err) {
+		// The patch is all-or-nothing: its test refuses it when another writer
+		// changed the node after it was read.
+		switch changed := c.nodeChangedSince(ctx, n.Name, live.ResourceVersion); {
+		case errors.Is(changed, errNodeChanged):
+			c.log.InfoContext(ctx, "Mount maintenance node patch refused by a concurrent node update; re-observing", "operation_id", j.Status.OperationID, "node", n.Name, "restore", restore, "error", err)
+			return changed
+		case unanswered(changed):
+			return changed
+		}
 	}
 	if err != nil {
 		c.log.WarnContext(ctx, "Mount maintenance node scheduling change not confirmed", "operation_id", j.Status.OperationID, "node", n.Name, "restore", restore, "error", err)
-		return fmt.Errorf("node %s scheduling change not confirmed; refresh before resuming%s", n.Name, forbiddenHint(err))
+		return fmt.Errorf("node %s scheduling change not confirmed; refresh the status before going on%s", n.Name, forbiddenHint(err))
 	}
 	// Re-read actual effect: an accepted patch alone does not finish this phase.
+	// A read that does not answer is repeated: cordon recognises its own effect.
 	observed, err := c.kube.CoreV1().Nodes().Get(ctx, n.Name, metav1.GetOptions{})
-	if err != nil || observed.UID != live.UID || observed.Spec.Unschedulable != unschedulable || observed.Annotations[ownerAnnotation] != annotations[ownerAnnotation] {
+	if err != nil {
+		return unread(err, fmt.Sprintf("node %s scheduling effect could not be verified", n.Name))
+	}
+	if observed.UID != live.UID || observed.Spec.Unschedulable != unschedulable || observed.Annotations[ownerAnnotation] != annotations[ownerAnnotation] {
 		return fmt.Errorf("node %s scheduling effect could not be verified", n.Name)
 	}
 	return nil
@@ -583,11 +602,18 @@ func (c *Controller) patchCordon(ctx context.Context, j *journal, n cephx.MountN
 // was read: nothing was written.
 var errNodeChanged = errors.New("node changed since it was read")
 
-// nodeChangedSince reports whether the node now has another resourceVersion.
-// A read that fails proves nothing.
-func (c *Controller) nodeChangedSince(ctx context.Context, name, version string) bool {
+// nodeChangedSince says why a patch of the node read at version was refused:
+// errNodeChanged when the node now has another resourceVersion, nil when it has
+// the same, and the failure of the read, which proves neither.
+func (c *Controller) nodeChangedSince(ctx context.Context, name, version string) error {
 	observed, err := c.kube.CoreV1().Nodes().Get(ctx, name, metav1.GetOptions{})
-	return err == nil && observed.ResourceVersion != version
+	switch {
+	case err != nil:
+		return unread(err, fmt.Sprintf("node %s refused its scheduling change and cannot be read again", name))
+	case observed.ResourceVersion != version:
+		return errNodeChanged
+	}
+	return nil
 }
 
 // reobserveNode turns a node patch refused by a concurrent node update into a

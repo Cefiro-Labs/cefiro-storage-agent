@@ -160,17 +160,13 @@ func (c *cephRadosClient) dialAndPublish(ctx context.Context, conn *rados.Conn) 
 	c.logger.Debug("connecting to Ceph cluster (librados)")
 	select {
 	case nativeConnectSlots <- struct{}{}:
-		metrics.SetCephNativeSlotsInUse(metrics.CephNativeSlotConnect, len(nativeConnectSlots))
 	default:
 		conn.Shutdown()
 		return cephcontract.NotStarted("native Ceph connection capacity exhausted")
 	}
 	connectDone := make(chan error, 1)
 	go func() {
-		defer func() {
-			<-nativeConnectSlots
-			metrics.SetCephNativeSlotsInUse(metrics.CephNativeSlotConnect, len(nativeConnectSlots))
-		}()
+		defer func() { <-nativeConnectSlots }()
 		connectDone <- c.native.dial(conn)
 	}()
 	select {
@@ -264,6 +260,11 @@ func (c *cephRadosClient) Close(ctx context.Context) error {
 var nativeOperationSlots = make(chan struct{}, 16)
 var nativeConnectSlots = make(chan struct{}, 8)
 
+func init() {
+	metrics.ReadCephNativeSlots(metrics.CephNativeSlotOperation, func() int { return len(nativeOperationSlots) })
+	metrics.ReadCephNativeSlots(metrics.CephNativeSlotConnect, func() int { return len(nativeConnectSlots) })
+}
+
 func (c *cephRadosClient) acquire() (*rados.Conn, func(), error) {
 	c.connMu.RLock()
 	defer c.connMu.RUnlock()
@@ -272,7 +273,6 @@ func (c *cephRadosClient) acquire() (*rados.Conn, func(), error) {
 	}
 	select {
 	case nativeOperationSlots <- struct{}{}:
-		metrics.SetCephNativeSlotsInUse(metrics.CephNativeSlotOperation, len(nativeOperationSlots))
 	default:
 		return nil, nil, fmt.Errorf("native Ceph operation capacity exhausted")
 	}
@@ -280,7 +280,6 @@ func (c *cephRadosClient) acquire() (*rados.Conn, func(), error) {
 	return c.conn, func() {
 		c.inflight.Done()
 		<-nativeOperationSlots
-		metrics.SetCephNativeSlotsInUse(metrics.CephNativeSlotOperation, len(nativeOperationSlots))
 	}, nil
 }
 

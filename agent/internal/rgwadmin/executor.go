@@ -167,7 +167,7 @@ func (s *session) call(ctx context.Context, f func(ctx context.Context, a *admin
 		if err == nil {
 			return nil
 		}
-		if isHostnameMismatch(err) && !s.gc.wrote && s.nameIdx+1 < len(s.t.tlsNames()) {
+		if isHostnameMismatch(err) && !s.gc.written() && s.nameIdx+1 < len(s.t.tlsNames()) {
 			s.nameIdx++
 			s.connect()
 			continue

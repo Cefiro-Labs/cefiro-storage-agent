@@ -79,6 +79,44 @@ func TestCancellationStillStopsOnUnverifiableNodes(t *testing.T) {
 	require.NotEqual(t, "cancelled", j.Status.Phase)
 }
 
+// Criterion 47 in a cancellation: a read that does not answer is read again,
+// forty in a row leave a blocker, and cancelling again grants new ones.
+func TestACancellationReadsAgainWhatDidNotAnswer(t *testing.T) {
+	c, k, req := fixture(t)
+	versionJournal(k)
+	ctx := context.Background()
+	s := advanceToNodePhase(t, c, req, start(t, c, req), "cordoning")
+	cm, j, err := c.loadJournal(ctx, req)
+	require.NoError(t, err)
+	j.ReadFailures = readFailureLimit - 1 // those of the maintenance are not the cancellation's
+	_, err = c.save(ctx, cm, j)
+	require.NoError(t, err)
+	cancel := func() {
+		t.Helper()
+		s, err = c.Execute(ctx, maintenanceRequest("cancel", s.OperationID, ""))
+		require.NoError(t, err)
+		require.Empty(t, s.Blockers)
+	}
+	cancel()
+	nodeRead := failing(k, "get", "nodes")
+	*nodeRead = errors.New("connection reset by peer")
+	for i := 1; i < readFailureLimit; i++ {
+		s = advance(t, c, req, s)
+		require.Empty(t, s.Blockers, "read %d", i)
+		require.Equal(t, "cancelling", s.Phase)
+	}
+	s = advance(t, c, req, s)
+	require.Len(t, s.Blockers, 1)
+	require.Contains(t, s.Blockers[0], "cannot verify node")
+	cancel()
+	s = advance(t, c, req, s)
+	require.Empty(t, s.Blockers)
+	*nodeRead = nil
+	s = advance(t, c, req, s)
+	require.Equal(t, "cancelled", s.Phase)
+	require.Zero(t, storedJournal(t, k).ReadFailures)
+}
+
 // Spec: docs/specs/mount-maintenance.md (Node scheduling change). The cordon
 // and the restoring uncordon both name the agent as their field manager.
 func TestNodeCordonPatchesNameTheFieldManager(t *testing.T) {

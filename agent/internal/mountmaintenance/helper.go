@@ -68,7 +68,7 @@ func (c *Controller) probe(ctx context.Context, j *journal, node cephx.MountNode
 		return c.createProbe(ctx, j, node)
 	}
 	if err != nil {
-		return nil, fmt.Errorf("node inspection pod is unavailable")
+		return nil, unread(err, "node inspection pod is unavailable")
 	}
 	if err := c.validateProbePod(ctx, j, node, pod); errors.Is(err, errProbeImageChanged) {
 		return c.probeFailed(ctx, j, node, "the inspection pod runs another agent image (the agent was upgraded during the probe)")
@@ -98,13 +98,13 @@ func (c *Controller) probeFailed(ctx context.Context, j *journal, node cephx.Mou
 	j.ProbeDiscard = true
 	j.ProbeWaits = 0
 	c.log.WarnContext(ctx, "Mount maintenance node inspection failed; replacing the probe", "operation_id", j.Status.OperationID, "node", node.Name, "probe", j.ProbeName, "attempt", j.ProbeFailures, "reason", reason)
-	if _, err := c.deleteProbe(ctx, j); err != nil {
-		return nil, err
-	}
+	// A deletion that fails is repeated before another probe is created, by the
+	// next step or after a resume (discardProbe), and its failure shows there.
+	_, err := c.deleteProbe(ctx, j)
 	if j.ProbeFailures >= probeAttempts {
 		return nil, fmt.Errorf("node inspection on node %s failed %d times (%s); resolve the cause, then resume or cancel", node.Name, j.ProbeFailures, reason)
 	}
-	return nil, nil
+	return nil, err
 }
 
 // discardProbe finishes replacing a failed probe: its identity is cleared only
@@ -128,15 +128,16 @@ func (c *Controller) probeFailureReason(ctx context.Context, j *journal, pod *co
 	if err != nil || json.Unmarshal(data, &p) != nil || p.Nonce != j.ProbeName || p.Error == "" {
 		return "the inspection pod failed"
 	}
-	if len(p.Error) > 256 {
-		return p.Error[:256]
-	}
-	return p.Error
+	return truncate(p.Error, 256)
 }
 
 // probeLogLimit bounds what a probe may write: its one JSON line is far
 // smaller, and a longer log is refused, never read truncated.
 const probeLogLimit = 4096
+
+// errProbeLogTooLong is a probe log past probeLogLimit: it was read, and
+// reading it again changes nothing.
+var errProbeLogTooLong = fmt.Errorf("node inspection log exceeds %d bytes", probeLogLimit)
 
 // readProbeLog reads the probe container's log, asking for one byte past
 // probeLogLimit so that a longer log is seen and refused.
@@ -144,7 +145,7 @@ func (c *Controller) readProbeLog(ctx context.Context, pod *corev1.Pod) ([]byte,
 	limit := int64(probeLogLimit + 1)
 	data, err := c.kube.CoreV1().Pods(c.config.Namespace).GetLogs(pod.Name, &corev1.PodLogOptions{Container: "probe", LimitBytes: &limit}).DoRaw(ctx)
 	if err == nil && len(data) > probeLogLimit {
-		err = fmt.Errorf("node inspection log exceeds %d bytes", probeLogLimit)
+		err = errProbeLogTooLong
 	}
 	return data, err
 }
@@ -207,7 +208,7 @@ func (c *Controller) deleteProbe(ctx context.Context, j *journal) (bool, error) 
 		return true, nil
 	}
 	if err != nil {
-		return false, fmt.Errorf("probe cleanup cannot be verified")
+		return false, unread(err, "probe cleanup cannot be verified")
 	}
 	if p.Labels[helperLabel] != j.Status.OperationID || (j.ProbeUID != "" && p.UID != j.ProbeUID) {
 		return false, fmt.Errorf("probe cleanup refused: pod identity changed")
@@ -220,6 +221,9 @@ func (c *Controller) deleteProbe(ctx context.Context, j *journal) (bool, error) 
 			return false, fmt.Errorf("node inspection pod %s/%s on node %s is still terminating after %d checks; its kubelet does not confirm the deletion: bring the node back, delete its Node object if it is gone for good, or force-delete the pod (kubectl delete pod --force --grace-period=0 -n %s %s), then resume or cancel again", p.Namespace, p.Name, p.Spec.NodeName, j.ProbeWaits, p.Namespace, p.Name)
 		}
 		return false, nil
+	}
+	if err := roomForEffect(ctx, j); err != nil {
+		return false, err
 	}
 	uid := p.UID
 	if err := c.kube.CoreV1().Pods(c.config.Namespace).Delete(ctx, p.Name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &uid}}); err != nil && !apierrors.IsNotFound(err) {
@@ -237,6 +241,9 @@ func (c *Controller) createProbe(ctx context.Context, j *journal, node cephx.Mou
 	if e != nil {
 		return nil, e
 	}
+	if e := roomForEffect(ctx, j); e != nil {
+		return nil, e
+	}
 	pod, e := c.kube.CoreV1().Pods(c.config.Namespace).Create(ctx, spec, metav1.CreateOptions{})
 	if e != nil {
 		return nil, fmt.Errorf("cannot create node inspection pod; check maintenance RBAC and admission policy")
@@ -251,7 +258,7 @@ func (c *Controller) createProbe(ctx context.Context, j *journal, node cephx.Mou
 func (c *Controller) expectedProbe(ctx context.Context, j *journal, node cephx.MountNode, selfUnavailable string) (*corev1.Pod, error) {
 	self, err := c.kube.CoreV1().Pods(c.config.Namespace).Get(ctx, c.config.PodName, metav1.GetOptions{})
 	if err != nil {
-		return nil, errors.New(selfUnavailable)
+		return nil, unread(err, selfUnavailable)
 	}
 	return probePod(self, j, node, c.config.Namespace)
 }
@@ -281,7 +288,7 @@ func (c *Controller) validateProbePod(ctx context.Context, j *journal, node ceph
 func (c *Controller) readProbeResult(ctx context.Context, j *journal, node cephx.MountNode, pod *corev1.Pod) (*MountProbe, error) {
 	data, err := c.readProbeLog(ctx, pod)
 	if err != nil {
-		return nil, fmt.Errorf("complete node inspection result unavailable")
+		return nil, unread(err, "complete node inspection result unavailable")
 	}
 	var p MountProbe
 	if !completeProbeCounters(data) || json.Unmarshal(data, &p) != nil || p.Protocol != 1 || p.Nonce != j.ProbeName || p.BootID != node.BootID || p.CredentialUsers == nil || p.Mounts < 0 || p.RBDDevices < 0 || p.NBDDevices < 0 || p.KernelClients < 0 || p.FuseClients < 0 || p.IdentifiedKernelClients < 0 || p.IdentifiedKernelClients > p.KernelClients {

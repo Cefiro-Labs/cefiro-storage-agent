@@ -13,6 +13,7 @@ import (
 	"net/http/httptrace"
 	"os"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -94,17 +95,35 @@ func newHTTPClient(roots *x509.CertPool, serverName string, dial func(context.Co
 // go-ceph's User has no field for the system and admin flags and its Bucket has
 // a plain bool for object lock, which cannot tell false from absent.
 type gatewayClient struct {
-	client     *http.Client
-	wrote      bool
+	client *http.Client
+	// wrote is this call's own flag, set by the transport's write goroutine,
+	// which a cancelled call does not wait for: each call takes a new one, so a
+	// late write of the previous call never marks the next.
+	wrote      *atomic.Bool
 	status     int
 	userBody   []byte
 	bucketBody []byte
 }
 
-func (g *gatewayClient) reset() { g.wrote, g.status, g.userBody, g.bucketBody = false, 0, nil, nil }
+func (g *gatewayClient) reset() {
+	g.wrote, g.status, g.userBody, g.bucketBody = new(atomic.Bool), 0, nil, nil
+}
+
+// written reports whether the call handed any byte of a request to the
+// connection.
+func (g *gatewayClient) written() bool { return g.wrote != nil && g.wrote.Load() }
 
 func (g *gatewayClient) Do(req *http.Request) (*http.Response, error) {
-	trace := &httptrace.ClientTrace{WroteRequest: func(httptrace.WroteRequestInfo) { g.wrote = true }}
+	if g.wrote == nil {
+		g.wrote = new(atomic.Bool)
+	}
+	wrote := g.wrote
+	trace := &httptrace.ClientTrace{
+		// WroteHeaders comes before the flush: from there on the gateway may have
+		// the request, and WroteRequest may never be seen by a cancelled call.
+		WroteHeaders: func() { wrote.Store(true) },
+		WroteRequest: func(httptrace.WroteRequestInfo) { wrote.Store(true) },
+	}
 	resp, err := g.client.Do(req.WithContext(httptrace.WithClientTrace(req.Context(), trace)))
 	if err != nil {
 		return nil, err

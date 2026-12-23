@@ -40,6 +40,7 @@ func TestAgentwireVocabularyIsStable(t *testing.T) {
 		{ChangeDeleted, "DELETED"},
 		{CapacityPolicyRejected, "capacity_policy_rejected"},
 		{LogScopeRefusal, "namespace is outside the agent's log scope"},
+		{AgentBusyPrefix, "agent busy: "},
 		{LogReadBusy, "agent busy: too many pod log reads running"},
 		{ReadScopeRefusal, "namespace is outside the agent's read scope"},
 		{ReclaimPolicyOutOfScope, "OUT_OF_SCOPE"},
@@ -48,6 +49,8 @@ func TestAgentwireVocabularyIsStable(t *testing.T) {
 	}
 	require.True(t, IsRADOSScan(ScanRADOSPrefix+ScanFull))
 	require.False(t, IsRADOSScan(ScanFull))
+	require.True(t, IsAgentBusy(LogReadBusy))
+	require.False(t, IsAgentBusy("unsupported command type: list_resource_page"))
 }
 
 // The agent pings at least as rarely as the API allows; pinging more often

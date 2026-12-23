@@ -36,11 +36,11 @@ func listPaged[T any](ctx context.Context, what string, max int, get func(metav1
 	seen := map[string]bool{}
 	for {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return nil, unread(err, fmt.Sprintf("%s cannot be listed: %s", what, err))
 		}
 		items, next, err := get(opts)
 		if err != nil {
-			return nil, fmt.Errorf("%s cannot be listed: %s", what, truncate(err.Error(), maxStatusMessageLen))
+			return nil, unread(err, fmt.Sprintf("%s cannot be listed: %s", what, truncate(err.Error(), maxStatusMessageLen)))
 		}
 		out = append(out, items...)
 		if len(out) > max {
@@ -142,6 +142,9 @@ func escapePointer(s string) string {
 // reads the node again to observe the effect. It touches only
 // spec.unschedulable and the two marker annotations.
 func (c *Controller) patchCordon(ctx context.Context, j *journal, live *corev1.Node, restore bool) error {
+	if err := roomForEffect(ctx); err != nil {
+		return err
+	}
 	node := j.Status.Node
 	ops := []map[string]any{
 		{"op": "test", "path": "/metadata/uid", "value": node.UID},
@@ -168,9 +171,14 @@ func (c *Controller) patchCordon(ctx context.Context, j *journal, live *corev1.N
 	ops = append(ops, map[string]any{"op": "add", "path": "/spec/unschedulable", "value": unschedulable})
 	patch, _ := json.Marshal(ops)
 	_, err := c.kube.CoreV1().Nodes().Patch(ctx, node.Name, types.JSONPatchType, patch, metav1.PatchOptions{FieldManager: fieldManager})
-	if (apierrors.IsInvalid(err) || apierrors.IsConflict(err)) && c.nodeChangedSince(ctx, node.Name, live.ResourceVersion) {
-		c.log.InfoContext(ctx, "Node maintenance node patch refused by a concurrent node update; re-observing", "operation_id", j.Status.OperationID, "node", node.Name, "restore", restore, "error", err)
-		return errNodeChanged
+	if apierrors.IsInvalid(err) || apierrors.IsConflict(err) {
+		switch changed := c.nodeChangedSince(ctx, node.Name, live.ResourceVersion); {
+		case errors.Is(changed, errNodeChanged):
+			c.log.InfoContext(ctx, "Node maintenance node patch refused by a concurrent node update; re-observing", "operation_id", j.Status.OperationID, "node", node.Name, "restore", restore, "error", err)
+			return changed
+		case unanswered(changed):
+			return changed // the refused patch wrote nothing
+		}
 	}
 	if err != nil {
 		c.log.WarnContext(ctx, "Node maintenance node scheduling change not confirmed", "operation_id", j.Status.OperationID, "node", node.Name, "restore", restore, "error", err)
@@ -178,16 +186,30 @@ func (c *Controller) patchCordon(ctx context.Context, j *journal, live *corev1.N
 		if apierrors.IsForbidden(err) {
 			forbidden = " (forbidden: restore the agent's node maintenance RBAC, or reconcile the node by hand)"
 		}
-		return fmt.Errorf("node %s scheduling change not confirmed (%s)%s; refresh before resuming", node.Name, serverMessage(err), forbidden)
+		return fmt.Errorf("node %s scheduling change not confirmed (%s)%s; refresh the status before going on", node.Name, serverMessage(err), forbidden)
 	}
+	// A read that does not answer is repeated: the next step recognises the
+	// cordon, or its restore, by the marker.
 	observed, err := c.kube.CoreV1().Nodes().Get(ctx, node.Name, metav1.GetOptions{})
-	if err != nil || observed.UID != live.UID || observed.Spec.Unschedulable != unschedulable || (observed.Annotations[nodemaint.MarkerAnnotation] == j.Status.OperationID) == restore {
+	if err != nil {
+		return unread(err, fmt.Sprintf("node %s scheduling effect could not be verified: %s", node.Name, serverMessage(err)))
+	}
+	if observed.UID != live.UID || observed.Spec.Unschedulable != unschedulable || (observed.Annotations[nodemaint.MarkerAnnotation] == j.Status.OperationID) == restore {
 		return fmt.Errorf("node %s scheduling effect could not be verified", node.Name)
 	}
 	return nil
 }
 
-func (c *Controller) nodeChangedSince(ctx context.Context, name, version string) bool {
+// nodeChangedSince says why a patch of the node read at version was refused:
+// errNodeChanged when the node now has another resourceVersion, nil when it has
+// the same, and the failure of the read, which proves neither.
+func (c *Controller) nodeChangedSince(ctx context.Context, name, version string) error {
 	observed, err := c.kube.CoreV1().Nodes().Get(ctx, name, metav1.GetOptions{})
-	return err == nil && observed.ResourceVersion != version
+	switch {
+	case err != nil:
+		return unread(err, fmt.Sprintf("node %s refused its scheduling change and cannot be read again: %s", name, serverMessage(err)))
+	case observed.ResourceVersion != version:
+		return errNodeChanged
+	}
+	return nil
 }

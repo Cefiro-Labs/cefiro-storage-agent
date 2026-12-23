@@ -229,6 +229,19 @@ const stoppingResultMessage = "agent stopping before the command handler finishe
 // abandonedResultPrefix starts the error of a handler abandoned at its bound.
 const abandonedResultPrefix = "command abandoned by agent after "
 
+// maintenanceContext bounds a maintenance action by the time its caller still
+// waits, deadline (zero when the API sent none), less the time its journal write
+// has of its own. The request that starts, finishes or cancels an operation
+// reads its status first, which may leave the action less than its own limit
+// (docs/specs/node-maintenance.md, criterion 46). A status shares its answer with
+// other callers, so one caller's deadline does not end it.
+func maintenanceContext(ctx context.Context, deadline time.Time, action string) (context.Context, context.CancelFunc) {
+	if deadline.IsZero() || action == nodemaint.ActionStatus {
+		return context.WithCancel(ctx)
+	}
+	return context.WithDeadline(ctx, deadline.Add(-agentwire.AgentMaintenanceCheckpointTimeout))
+}
+
 // dispatch routes the command to its handler under the bounded ctx.
 func (cd *CommandDispatcher) dispatch(ctx context.Context, cmd *v1.Command) *v1.CommandResult {
 	if legacy := resourcepolicy.LegacyPayloadType(cmd); legacy != "" {
@@ -282,8 +295,12 @@ func (cd *CommandDispatcher) dispatch(ctx context.Context, cmd *v1.Command) *v1.
 	}
 	switch payload := cmd.Payload.(type) {
 	case *v1.Command_CephxMountMaintenanceRequest:
+		ctx, cancel := maintenanceContext(ctx, received.deadline, payload.CephxMountMaintenanceRequest.GetAction())
+		defer cancel()
 		return handlers.HandleMountMaintenance(ctx, cmd.Id, payload.CephxMountMaintenanceRequest, cd.mountMaintenance)
 	case *v1.Command_NodeMaintenanceRequest:
+		ctx, cancel := maintenanceContext(ctx, received.deadline, payload.NodeMaintenanceRequest.GetAction())
+		defer cancel()
 		return handlers.HandleNodeMaintenance(ctx, cmd.Id, payload.NodeMaintenanceRequest, cd.nodeMaintenance)
 	case *v1.Command_MirrorPeeringRequest:
 		return handlers.HandleMirrorPeering(ctx, cmd.Id, payload.MirrorPeeringRequest, cd.mirrorPeering)

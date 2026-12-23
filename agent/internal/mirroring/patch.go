@@ -24,6 +24,8 @@ type poolState struct {
 	SecretNames      []string
 	HasAnnotations   bool
 	Annotations      map[string]string
+	// Deleting is a pool whose deletion was asked for.
+	Deleting bool
 }
 
 func readPool(obj *unstructured.Unstructured) poolState {
@@ -37,6 +39,7 @@ func readPool(obj *unstructured.Unstructured) poolState {
 	p.SecretNames, p.HasSecretNames, _ = unstructured.NestedStringSlice(obj.Object, "spec", "mirroring", "peers", "secretNames")
 	p.Annotations = obj.GetAnnotations()
 	p.HasAnnotations = p.Annotations != nil
+	p.Deleting = obj.GetDeletionTimestamp() != nil
 	return p
 }
 

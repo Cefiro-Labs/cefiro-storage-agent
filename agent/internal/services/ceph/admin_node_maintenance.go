@@ -402,7 +402,7 @@ func parseInspectTree(raw []byte, osds []int, flags map[string][]string) (holds 
 	for i, osd := range osds {
 		id, found := idOf["osd."+strconv.Itoa(osd)]
 		if !found {
-			return nil, "", fmt.Errorf("osd.%d is not in the Ceph CRUSH tree", osd)
+			return nil, "", cephcontract.Answered(fmt.Errorf("osd.%d is not in the Ceph CRUSH tree", osd))
 		}
 		firstHost := true
 		for steps := 0; steps <= len(byID); steps++ {

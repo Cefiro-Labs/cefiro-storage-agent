@@ -411,10 +411,10 @@ func quorumVotes(ranks []*int32) map[int32]bool {
 	return votes
 }
 
-// otherwise osd_pools is a missing required resource.
 // readPools reads `osd pool ls detail`. Snapshot discovery derives its walk
 // from this complete pool list: failed, malformed and names-only responses are
 // unknown, never an empty inventory. It reports whether the list is usable;
+// otherwise osd_pools is a missing required resource.
 func (c *CephStateCollector) readPools(commands *stateCollectionCommands, namespace string, snap *CephStateSnapshot) bool {
 	poolRead := radosResource("osd_pools")
 	out, _, poolErr := commands.mon(marshalCephArgs(c.logger, poolRead.Prefix, poolRead.Args))

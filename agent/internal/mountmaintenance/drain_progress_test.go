@@ -300,21 +300,34 @@ func TestOptimisticConflictIsReobservedNotFailure(t *testing.T) {
 		s = advance(t, c, req, s)
 		require.Contains(t, strings.Join(s.Blockers, "\n"), "scheduling change not confirmed")
 	})
-	t.Run("a refusal whose node cannot be read again still fails", func(t *testing.T) {
-		c, k, req := fixture(t)
-		s := advanceToNodePhase(t, c, req, start(t, c, req), "cordoning")
-		refused := refuseNodePatch(t, k, false, patchTestFailed())
-		k.PrependReactor("get", "nodes", func(ktesting.Action) (bool, runtime.Object, error) {
-			if *refused == 0 {
-				return false, nil, nil
+	// The refusal wrote nothing: what is missing is only why, so the next step
+	// reads the node again (criterion 47). A read the API server refuses leaves
+	// the change unconfirmed.
+	for name, answer := range map[string]error{
+		"does not answer": apierrors.NewServiceUnavailable("unavailable"),
+		"is refused":      apierrors.NewForbidden(schema.GroupResource{Resource: "nodes"}, "node", nil),
+	} {
+		t.Run("a refusal whose next read of the node "+name, func(t *testing.T) {
+			c, k, req := fixture(t)
+			s := advanceToNodePhase(t, c, req, start(t, c, req), "cordoning")
+			refused := refuseNodePatch(t, k, false, patchTestFailed())
+			k.PrependReactor("get", "nodes", func(ktesting.Action) (bool, runtime.Object, error) {
+				return *refused == 1 && answer != nil, nil, answer
+			})
+			s = advance(t, c, req, s)
+			require.Equal(t, 1, *refused)
+			require.Equal(t, "cordoning", s.Nodes[0].Phase)
+			if !apierrors.IsServiceUnavailable(answer) {
+				require.Contains(t, strings.Join(s.Blockers, "\n"), "scheduling change not confirmed")
+				return
 			}
-			return true, nil, apierrors.NewServiceUnavailable("unavailable")
+			require.Empty(t, s.Blockers)
+			require.Equal(t, 1, storedJournal(t, k).ReadFailures)
+			answer = nil
+			s = advance(t, c, req, s)
+			require.Equal(t, "draining", s.Nodes[0].Phase)
 		})
-		s = advance(t, c, req, s)
-		require.Equal(t, 1, *refused)
-		require.Contains(t, strings.Join(s.Blockers, "\n"), "scheduling change not confirmed", "a read that fails proves no concurrent change")
-		require.Equal(t, "cordoning", s.Nodes[0].Phase)
-	})
+	}
 	t.Run("eviction UID precondition (409)", func(t *testing.T) {
 		c, k, req := fixture(t)
 		replaced := false

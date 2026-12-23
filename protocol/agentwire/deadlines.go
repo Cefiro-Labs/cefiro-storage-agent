@@ -27,3 +27,20 @@ const DefaultCommandWait = MaxCommandWait
 // The agent starts its bound later than the API starts its wait, so a strictly
 // shorter API wait is enough; the margin absorbs queueing and clock jitter.
 const MaxCommandWait = AgentHandlerTimeout - 30*time.Second // 2m30s
+
+// AgentMaintenanceActionTimeout bounds the wait for its turn, the reads and the
+// effect of one mount or node maintenance action on the agent, from the moment
+// the maintenance takes the command up, and AgentMaintenanceCheckpointTimeout
+// the journal write that ends it. Together they end before the API's step
+// worker stops waiting: a read that hangs is then answered as a read to
+// repeat, instead of leaving a step whose outcome the API does not know and
+// never repeats. Every action has the bound, since one that hangs keeps the
+// next step waiting for its turn. A start has AgentMaintenanceStartTimeout
+// instead: it runs with no operation going on, so it keeps no step waiting, and
+// its plan reads far more than a step does; it ends before the request that
+// asked for it.
+const (
+	AgentMaintenanceActionTimeout     = 35 * time.Second
+	AgentMaintenanceStartTimeout      = 50 * time.Second
+	AgentMaintenanceCheckpointTimeout = 5 * time.Second
+)

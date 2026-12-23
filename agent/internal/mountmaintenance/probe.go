@@ -103,8 +103,11 @@ func countCephMounts(r io.Reader, p *MountProbe) (int, error) {
 		if len(parts) != 2 {
 			return 0, fmt.Errorf("invalid mount inventory")
 		}
-		fields := strings.Fields(parts[1])
-		if len(fields) < 3 {
+		// The kernel separates type, source and options by one space and escapes
+		// a space inside them. A mount made with an empty source leaves its field
+		// empty, which is a line like any other.
+		fields := strings.Split(parts[1], " ")
+		if len(fields) < 3 || fields[0] == "" || fields[2] == "" {
 			return 0, fmt.Errorf("invalid mount inventory")
 		}
 		if fields[0] == "ceph" || strings.Contains(fields[0], "ceph-fuse") || fields[0] == "fuse.ceph" {

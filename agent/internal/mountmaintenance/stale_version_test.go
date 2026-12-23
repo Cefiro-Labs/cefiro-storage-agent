@@ -17,6 +17,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	kubefake "k8s.io/client-go/kubernetes/fake"
 	ktesting "k8s.io/client-go/testing"
 )
@@ -109,7 +110,7 @@ func TestStaleResumeChangesNothing(t *testing.T) {
 	failNodeReads := true
 	k.PrependReactor("get", "nodes", func(ktesting.Action) (bool, runtime.Object, error) {
 		if failNodeReads {
-			return true, nil, errors.New("unavailable")
+			return true, nil, apierrors.NewForbidden(schema.GroupResource{Resource: "nodes"}, "node", nil)
 		}
 		return false, nil, nil
 	})
@@ -159,7 +160,7 @@ func TestEveryLoggedEventCarriesOperationID(t *testing.T) {
 		fail := true
 		k.PrependReactor("get", "nodes", func(ktesting.Action) (bool, runtime.Object, error) {
 			if fail {
-				return true, nil, errors.New("unavailable")
+				return true, nil, apierrors.NewForbidden(schema.GroupResource{Resource: "nodes"}, "node", nil)
 			}
 			return false, nil, nil
 		})

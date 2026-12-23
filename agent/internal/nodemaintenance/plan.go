@@ -607,18 +607,32 @@ func reviewToken(st *nodemaint.Status, drain []podInfo) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// readFacts runs the inspection and decodes its answer.
+// cephReadTimeout bounds one inspection of Ceph: a new connection and eight
+// queries or more, one after another, which a busy cluster may take many
+// seconds to answer. Monitors that do not answer take only part of a step's
+// time: a Cancel, which needs no Ceph, waits for its turn meanwhile.
+const cephReadTimeout = 25 * time.Second
+
+// readFacts runs the inspection and decodes its answer. A failure is a
+// readError unless Ceph answered it: asking again gets the same then.
 func (c *Controller) readFacts(ctx context.Context, namespace string, req nodemaint.InspectRequest) (*nodemaint.CephFacts, error) {
 	if c.inspector == nil {
 		return nil, errors.New("the Ceph cluster cannot be read: no Ceph connection is configured")
 	}
+	ctx, cancel := context.WithTimeout(ctx, cephReadTimeout)
+	defer cancel()
 	raw, err := c.inspector.InspectNodeMaintenance(ctx, namespace, req)
 	if err != nil {
-		return nil, fmt.Errorf("the Ceph cluster cannot be read: %s", truncate(err.Error(), maxStatusMessageLen))
+		failure := fmt.Errorf("the Ceph cluster cannot be read: %s", truncate(err.Error(), maxStatusMessageLen))
+		var answered interface{ CephAnswered() bool }
+		if errors.As(err, &answered) && answered.CephAnswered() {
+			return nil, failure
+		}
+		return nil, &readError{failure}
 	}
 	var facts nodemaint.CephFacts
 	if err := json.Unmarshal([]byte(raw), &facts); err != nil {
-		return nil, errors.New("the Ceph cluster cannot be read: its answer cannot be decoded")
+		return nil, &readError{errors.New("the Ceph cluster cannot be read: its answer cannot be decoded")}
 	}
 	return &facts, nil
 }

@@ -9,6 +9,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	ktesting "k8s.io/client-go/testing"
 )
 
@@ -88,13 +89,13 @@ func TestCancelRestoresOnlyANodeCarryingItsMarker(t *testing.T) {
 		require.Empty(t, h.nodePatches())
 		require.Equal(t, opID, h.node(nodeName).Annotations[nodemaint.MarkerAnnotation], "the replacement is left alone")
 	})
-	t.Run("a node that cannot be read keeps the operation cancelling with a blocker", func(t *testing.T) {
+	t.Run("a node that may not be read keeps the operation cancelling with a blocker", func(t *testing.T) {
 		h := newHarness(t)
 		stepToDraining(h)
 		st, err := h.cancel("")
 		require.NoError(t, err)
 		h.k.PrependReactor("get", "nodes", func(ktesting.Action) (bool, runtime.Object, error) {
-			return true, nil, apierrors.NewServiceUnavailable("apiserver down")
+			return true, nil, apierrors.NewForbidden(schema.GroupResource{Resource: "nodes"}, nodeName, nil)
 		})
 		st = h.step(st)
 		require.Equal(t, nodemaint.PhaseCancelling, st.Phase)

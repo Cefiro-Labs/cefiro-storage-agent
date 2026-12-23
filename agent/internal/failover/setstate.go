@@ -3,10 +3,12 @@ package failover
 import (
 	"context"
 	"encoding/json"
+	"reflect"
 
 	v1 "github.com/Cefiro-Labs/cefiro-storage-agent/protocol/api/v1"
 	wire "github.com/Cefiro-Labs/cefiro-storage-agent/protocol/failover"
 
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
@@ -24,7 +26,8 @@ type stateStep struct {
 // setState answers the set_state action. Every claim is read and every guard
 // of criteria 22 and 31 runs before the first write; a write is a create, or a
 // JSON patch that tests the replication's UID and resource version and
-// replaces spec.replicationState alone (criterion 36).
+// replaces spec.replicationState alone (criterion 36), made again when the
+// replication's status changed since it was read (criterion 44).
 func (r *run) setState(ctx context.Context) *v1.MirrorFailoverResponse {
 	results := make([]wire.ClaimResult, 0, len(r.in.Claims))
 	for _, c := range r.in.Claims {
@@ -54,17 +57,62 @@ func (r *run) setState(ctx context.Context) *v1.MirrorFailoverResponse {
 			res.Claims[i].Outcome, res.Claims[i].ReplicationUID = wire.OutcomeCreated, string(created.GetUID())
 			continue
 		}
+		outcome, p, err := r.patchState(ctx, s)
+		switch {
+		case p != nil:
+			res.Claims[i].Outcome, res.Claims[i].Code, res.Claims[i].Message = wire.OutcomeRefused, p.code, p.message
+			return r.failed(res, p.code, p.message)
+		case err != nil:
+			return r.writeFailed(res, i, "patch the replication of", err)
+		}
+		res.Claims[i].Outcome, res.Claims[i].ReplicationUID = outcome, string(s.live.GetUID())
+	}
+	return r.ok(res)
+}
+
+// statePatchAttempts is how many times a state patch is sent when Kubernetes
+// refuses it because the replication changed after it was read: its controller
+// writes its status, and up to 100 claims are read before the first write.
+const statePatchAttempts = 3
+
+// patchState replaces the replication's state. A patch refused as a conflict
+// or as a failed test (a 409 or a 422) while the replication has another
+// resource version than the patch tested, and the same spec, is made again from
+// a new read of the same replication that passes every guard again,
+// statePatchAttempts times in all. A replication that no longer passes them is
+// the problem returned, and one already in the state is unchanged. Any other
+// change of its spec, and its deletion, is somebody's decision, a resync they
+// asked for say, which this step did not read: the refusal stands. A patch whose
+// outcome is unknown is never sent again.
+func (r *run) patchState(ctx context.Context, s stateStep) (string, *problem, error) {
+	for attempt := 1; ; attempt++ {
 		patch, _ := json.Marshal([]map[string]any{
 			{"op": "test", "path": "/metadata/uid", "value": string(s.live.GetUID())},
 			{"op": "test", "path": "/metadata/resourceVersion", "value": s.live.GetResourceVersion()},
 			{"op": "replace", "path": "/spec/replicationState", "value": r.in.State},
 		})
-		if _, err := r.resource(replicationGVR, r.ns).Patch(ctx, s.claim.Name, types.JSONPatchType, patch, metav1.PatchOptions{FieldManager: fieldManager}); err != nil {
-			return r.writeFailed(res, i, "patch the replication of", err)
+		_, err := r.resource(replicationGVR, r.ns).Patch(ctx, s.claim.Name, types.JSONPatchType, patch, metav1.PatchOptions{FieldManager: fieldManager})
+		if err == nil {
+			return wire.OutcomePatched, nil, nil
 		}
-		res.Claims[i].Outcome, res.Claims[i].ReplicationUID = wire.OutcomePatched, string(s.live.GetUID())
+		if attempt >= statePatchAttempts || (!apierrors.IsConflict(err) && !apierrors.IsInvalid(err)) {
+			return "", nil, err
+		}
+		now, p := r.planState(ctx, s.claim)
+		switch {
+		case p != nil:
+			return "", p, nil
+		case now.live == nil || now.live.GetUID() != s.live.GetUID():
+			return "", refusal(wire.CodeUIDMismatch, "the replication of "+s.claim.Name+" is not the one this step read"), nil
+		case now.unchanged:
+			return wire.OutcomeUnchanged, nil, nil
+		case now.live.GetResourceVersion() == s.live.GetResourceVersion():
+			return "", nil, err // the refusal was not a race
+		case now.live.GetDeletionTimestamp() != nil || !reflect.DeepEqual(now.live.Object["spec"], s.live.Object["spec"]):
+			return "", nil, err // nor was it a status write
+		}
+		s = now
 	}
-	return r.ok(res)
 }
 
 func (r *run) writeFailed(res wire.Result, i int, what string, err error) *v1.MirrorFailoverResponse {

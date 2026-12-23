@@ -21,7 +21,9 @@ import (
 // Recorded contains the UIDs approved at start. Reviewed distinguishes an
 // approved empty list from a journal created by an older agent. Progress starts the agent's
 // 15-minute clock. Waits counts settling or recovering observations; settling's
-// wait for Rook's hold is timed by HoldWaitSince instead.
+// wait for Rook's hold is timed by HoldWaitSince instead. Unread counts the
+// steps in a row whose read did not answer, and UnreadSince is when the row
+// began (criterion 45).
 type journal struct {
 	Status        nodemaint.Status `json:"status"`
 	Identity      string           `json:"identity"`
@@ -30,6 +32,8 @@ type journal struct {
 	Progress      time.Time        `json:"progress"`
 	LastRemaining int              `json:"last_remaining"`
 	Waits         int              `json:"waits,omitempty"`
+	Unread        int              `json:"unread,omitempty"`
+	UnreadSince   time.Time        `json:"unread_since,omitzero"`
 	Finished      bool             `json:"finished,omitempty"`
 	Reviewed      bool             `json:"reviewed,omitempty"`
 	// Keep older agents from replacing the approved UIDs on rollback.
@@ -135,8 +139,10 @@ func (c *Controller) save(ctx context.Context, cm *corev1.ConfigMap, j *journal)
 // write creates the journal ConfigMap, or updates it at the resource version
 // it was read at: a concurrent writer makes it an error. A failure is
 // uncertain, never a refusal that proves no write: the next step re-observes
-// whatever the step did.
+// whatever the step did. It has time of its own (checkpoint).
 func (c *Controller) write(ctx context.Context, cm *corev1.ConfigMap, j *journal, data []byte) (*nodemaint.Status, error) {
+	ctx, cancel := checkpoint(ctx)
+	defer cancel()
 	var err error
 	if cm == nil {
 		cm, err = c.kube.CoreV1().ConfigMaps(c.config.Namespace).Create(ctx, &corev1.ConfigMap{

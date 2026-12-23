@@ -24,6 +24,8 @@ import (
 type commandLedger struct {
 	mu      sync.Mutex
 	entries map[string]*commandRecord
+	// completed are the IDs of the completed entries, oldest completion first.
+	completed []string
 }
 
 // commandRecord is one ledger entry: the payload's fingerprint, done (closed
@@ -34,16 +36,17 @@ type commandRecord struct {
 	result *v1.CommandResult
 }
 
-// ledgerCapacity bounds the entries. Completed ones are evicted to make room;
-// with every entry still running, a new mutation is refused.
+// ledgerCapacity bounds the entries. The one that completed first is evicted
+// to make room: the API is the least likely to deliver it again. With every
+// entry still running, a new mutation is refused.
 const ledgerCapacity = 4096
 
 // run executes cmd through exec unless the ledger already holds its ID. IDs
 // cannot be reused with different payloads. The ID is reserved before exec, so
 // concurrent duplicates never execute a mutation twice. A duplicate waits for
 // the first delivery and gets a copy of its kept result, or nil when ctx ends
-// first.
-func (l *commandLedger) run(ctx context.Context, cmd *v1.Command, exec func() *v1.CommandResult) *v1.CommandResult {
+// first; it calls waiting before it waits, since it runs nothing from there on.
+func (l *commandLedger) run(ctx context.Context, cmd *v1.Command, waiting func(), exec func() *v1.CommandResult) *v1.CommandResult {
 	if cmd.Id == "" {
 		return handlers.ErrorResult("", "mutation requires a command ID")
 	}
@@ -55,7 +58,7 @@ func (l *commandLedger) run(ctx context.Context, cmd *v1.Command, exec func() *v
 		// (for example before a restart).
 		return handlers.ErrorResult(cmd.Id, "command payload cannot be fingerprinted; command was not executed by this delivery: "+err.Error())
 	}
-	record, cached, execute := l.reserve(ctx, cmd.Id, hash)
+	record, cached, execute := l.reserve(ctx, cmd.Id, hash, waiting)
 	if !execute {
 		return cached
 	}
@@ -73,7 +76,7 @@ func (l *commandLedger) has(id string) bool {
 // duplicate gets instead: the first delivery's kept result once it finished,
 // a refusal for a different payload or a full ledger, or nil when ctx ends
 // while it waits.
-func (l *commandLedger) reserve(ctx context.Context, id string, hash [32]byte) (*commandRecord, *v1.CommandResult, bool) {
+func (l *commandLedger) reserve(ctx context.Context, id string, hash [32]byte, waiting func()) (*commandRecord, *v1.CommandResult, bool) {
 	l.mu.Lock()
 	if l.entries == nil {
 		l.entries = make(map[string]*commandRecord)
@@ -83,6 +86,7 @@ func (l *commandLedger) reserve(ctx context.Context, id string, hash [32]byte) (
 		if old.hash != hash {
 			return nil, handlers.ErrorResult(id, "command ID reused with different payload"), false
 		}
+		waiting()
 		select {
 		case <-old.done:
 			return nil, proto.Clone(old.result).(*v1.CommandResult), false
@@ -103,17 +107,11 @@ func (l *commandLedger) reserve(ctx context.Context, id string, hash [32]byte) (
 	return record, nil, true
 }
 
-// evictCompleted is called with mu held.
+// evictCompleted makes room for one entry. It is called with mu held.
 func (l *commandLedger) evictCompleted() {
-	for id, old := range l.entries {
-		select {
-		case <-old.done:
-			delete(l.entries, id)
-		default:
-		}
-		if len(l.entries) < ledgerCapacity {
-			return
-		}
+	for len(l.entries) >= ledgerCapacity && len(l.completed) > 0 {
+		delete(l.entries, l.completed[0])
+		l.completed = l.completed[1:]
 	}
 }
 
@@ -125,6 +123,9 @@ func (l *commandLedger) execute(id string, record *commandRecord, rgw bool, exec
 	defer func() {
 		record.result = compactLedgerResult(withholdRGWSecret(result, rgw))
 		close(record.done)
+		l.mu.Lock()
+		l.completed = append(l.completed, id)
+		l.mu.Unlock()
 	}()
 	result = exec()
 	if result == nil {

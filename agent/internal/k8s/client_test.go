@@ -4,6 +4,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"os"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -34,4 +35,18 @@ func TestGetK8sRestConfig(t *testing.T) {
 		assert.Equal(t, float32(clientQPS), cfg.QPS)
 		assert.Equal(t, clientBurst, cfg.Burst)
 	})
+}
+
+// The Kubernetes libraries read both variables when a client is built, which
+// is after the agent loads its configuration.
+func TestALostConnectionIsNoticedWithinAMaintenanceStep(t *testing.T) {
+	logger := slog.New(slog.DiscardHandler)
+	t.Setenv("HTTP2_READ_IDLE_TIMEOUT_SECONDS", "")
+	t.Setenv("HTTP2_PING_TIMEOUT_SECONDS", "7")
+	_, _ = GetK8sRestConfig(logger)
+	assert.Equal(t, "10", os.Getenv("HTTP2_READ_IDLE_TIMEOUT_SECONDS"))
+	assert.Equal(t, "7", os.Getenv("HTTP2_PING_TIMEOUT_SECONDS"), "what the operator set stays")
+	t.Setenv("HTTP2_PING_TIMEOUT_SECONDS", "")
+	_, _ = GetK8sRestConfig(logger)
+	assert.Equal(t, "10", os.Getenv("HTTP2_PING_TIMEOUT_SECONDS"))
 }

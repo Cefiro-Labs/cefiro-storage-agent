@@ -55,6 +55,7 @@ type fakeSession struct {
 	peers       []cephcontract.MirrorPeer
 	peersErr    error
 	removeErr   error
+	onRemove    func()
 	tokensMade  int
 	removed     []string
 	closed      int
@@ -80,6 +81,9 @@ func (s *fakeSession) Peers(context.Context, string) ([]cephcontract.MirrorPeer,
 func (s *fakeSession) RemovePeer(_ context.Context, _ string, uuid string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.onRemove != nil {
+		s.onRemove()
+	}
 	if s.removeErr != nil {
 		return s.removeErr
 	}

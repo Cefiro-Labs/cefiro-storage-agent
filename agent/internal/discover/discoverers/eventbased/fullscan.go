@@ -66,11 +66,13 @@ var scannedKinds = []schema.GroupVersionKind{
 	// confirmed absent, so this is a no-op there rather than an error. VolumeSnapshotClass is
 	// cluster-scoped; VolumeSnapshot is namespaced (listed cluster-wide, like PVC).
 	{Group: snapshotAPIGroup, Version: "v1", Kind: "VolumeSnapshotClass"},
-	{Group: snapshotAPIGroup, Version: "v1", Kind: "VolumeSnapshot"},
 	// VolumeSnapshotContent is cluster-scoped; it carries status.snapshotHandle
 	// (correlates to a Ceph csi-snap-<uuid>) and spec.volumeSnapshotRef, which
 	// the API joins against the Ceph-side snapshot inventory to flag orphans.
+	// It is listed before the snapshots: its driver tells one whose class is
+	// gone (backingOfClaim).
 	{Group: snapshotAPIGroup, Version: "v1", Kind: "VolumeSnapshotContent"},
+	{Group: snapshotAPIGroup, Version: "v1", Kind: "VolumeSnapshot"},
 	// Group snapshots (groupsnapshot.storage.k8s.io) — still beta upstream,
 	// shipped as v1beta1 and v1beta2. Pin v1beta2: it is the CRD storage
 	// version and the server-preferred one, and reading v1beta1 made the
@@ -80,9 +82,9 @@ var scannedKinds = []schema.GroupVersionKind{
 	// VolumeGroupSnapshot namespaced. Same graceful CRDNotFound skip when
 	// the CRDs are absent.
 	{Group: groupSnapshotAPIGroup, Version: "v1beta2", Kind: "VolumeGroupSnapshotClass"},
-	{Group: groupSnapshotAPIGroup, Version: "v1beta2", Kind: "VolumeGroupSnapshot"},
 	// Member handles keep native Ceph snapshots associated with their group content.
 	{Group: groupSnapshotAPIGroup, Version: "v1beta2", Kind: "VolumeGroupSnapshotContent"},
+	{Group: groupSnapshotAPIGroup, Version: "v1beta2", Kind: "VolumeGroupSnapshot"},
 	{Group: "", Version: "v1", Kind: "PersistentVolumeClaim"},
 	{Group: objectBucketAPIGroup, Version: "v1alpha1", Kind: "ObjectBucketClaim"},
 	{Group: objectBucketAPIGroup, Version: "v1alpha1", Kind: "ObjectBucket"},
@@ -851,35 +853,66 @@ type claimBacking int
 
 const (
 	// backingUndecided: the class is not among the known ones (created since,
-	// or none named, or no scan published yet). Fail closed: not reported.
+	// deleted, or none named, or no scan published yet) and the object does not
+	// record a Ceph driver either. Fail closed: not reported.
 	backingUndecided claimBacking = iota
-	// backingCeph: its class's provisioner or driver is a Ceph CSI driver.
+	// backingCeph: its class's provisioner or driver, or the driver recorded for
+	// the object itself, is a Ceph CSI driver.
 	backingCeph
-	// backingOther: its class is known and is not a Ceph CSI one.
+	// backingOther: its class's driver, or the one recorded for an object that
+	// names no class, is known and is not a Ceph CSI one.
 	backingOther
 )
 
+// provisionerAnnotations are where a claim records its provisioner, in the order
+// they are read.
+var provisionerAnnotations = []string{agentwire.ProvisionerAnnotation, agentwire.ProvisionerAnnotationBeta}
+
 // backingOfClaim decides a scoped kind's object through the known classes
 // ("<class kind>/<name>" -> Ceph-backed), the one predicate of the storage
-// allowlist (collectCephStorageObject). An object naming no class is
-// undecided: a statically provisioned claim is not recognised as Ceph-backed.
+// allowlist (collectCephStorageObject), and through what the object records of
+// its own driver, which outlives a deleted class: its volumes and snapshots go
+// on. A snapshot is bound to a content that names its driver (known under
+// "<content kind>/<name>"). A claim records its provisioner in an annotation,
+// which decides only while its class is not known: a restore from a backup
+// copies the annotation of the cluster the claim came from, so a claim of a
+// Ceph class may name another driver. For that reason another driver leaves the
+// claim of a class not known yet undecided: the class may be a Ceph one created
+// just before it, which the next scan lists. An object that names no class and records
+// nothing is undecided: a statically provisioned claim is not recognised as
+// Ceph-backed.
 func backingOfClaim(kind string, obj map[string]interface{}, classes map[string]bool) claimBacking {
 	sk, ok := storageKindOf(kind)
 	if !ok || sk.classKind == "" {
 		return backingUndecided
 	}
+	if sk.content != "" {
+		if content, _, _ := unstructured.NestedString(obj, "status", sk.contentField); content != "" && classes[sk.content+"/"+content] {
+			return backingCeph
+		}
+	}
 	class, _, _ := unstructured.NestedString(obj, "spec", sk.classField)
-	if class == "" {
+	if class != "" {
+		if ceph, seen := classes[sk.classKind+"/"+class]; ceph {
+			return backingCeph
+		} else if seen {
+			return backingOther
+		}
+	}
+	if kind != "PersistentVolumeClaim" {
 		return backingUndecided
 	}
-	ceph, seen := classes[sk.classKind+"/"+class]
-	switch {
-	case !seen:
-		return backingUndecided
-	case ceph:
-		return backingCeph
+	for _, annotation := range provisionerAnnotations {
+		switch p, _, _ := unstructured.NestedString(obj, "metadata", "annotations", annotation); {
+		case isCephDriver(p):
+			return backingCeph
+		case p != "" && class != "":
+			return backingUndecided
+		case p != "":
+			return backingOther
+		}
 	}
-	return backingOther
+	return backingUndecided
 }
 
 // bucketClassKind is the class kind of the bucket claims in the storage
@@ -904,9 +937,10 @@ func isRookBucketProvisioner(name string) bool {
 }
 
 // collectCephStorageObject records one scanned object into the event allowlist
-// when it is backed by Ceph, and remembers every class, and whether it is
-// Ceph-backed, on the way.
-// It relies on the scan visiting each class kind before the objects that name it.
+// when it is backed by Ceph, and remembers every class and every snapshot
+// content, and whether it is Ceph-backed, on the way.
+// It relies on the scan visiting each class and content kind before the objects
+// that name it.
 //
 // The cluster-scoped *Content bound to a snapshot is recorded under "default":
 // that is where Kubernetes files events for objects with no namespace of their
@@ -921,9 +955,6 @@ func collectCephStorageObject(kind string, obj map[string]interface{}, cephClass
 		return
 	}
 	classKey := func(k, n string) string { return k + "/" + n }
-	isCephBacked := func(k, n string) bool {
-		return n != "" && cephClasses[classKey(k, n)]
-	}
 
 	switch kind {
 	case "StorageClass":
@@ -936,13 +967,17 @@ func collectCephStorageObject(kind string, obj map[string]interface{}, cephClass
 	case "VolumeGroupSnapshotClass":
 		drv, _, _ := unstructured.NestedString(obj, "driver")
 		cephClasses[classKey("VolumeGroupSnapshotClass", name)] = isCephDriver(drv)
+	case "VolumeSnapshotContent", "VolumeGroupSnapshotContent":
+		drv, _, _ := unstructured.NestedString(obj, "spec", "driver")
+		cephClasses[classKey(kind, name)] = isCephDriver(drv)
 	default:
 		sk, ok := storageKindOf(kind)
 		if !ok || sk.eventsOnly {
 			return
 		}
-		// ponytail: a claim is matched through its class. A statically
-		// provisioned claim with no storageClassName is not recognised as ours
+		// ponytail: a claim is matched through its class or its recorded
+		// provisioner (backingOfClaim). A statically provisioned claim, which has
+		// neither, is not recognised as ours
 		// and its events are not shipped; resolving those would mean listing
 		// PVs, which the API reads live instead. A bucket claim is matched
 		// through its class's bucket provisioner (one of another provisioner,
@@ -950,11 +985,8 @@ func collectCephStorageObject(kind string, obj map[string]interface{}, cephClass
 		// have no class: the group alone says they are ours, and the events of
 		// a user, topic or notification in an application namespace ship,
 		// nothing else of the namespace does.
-		if sk.classKind != "" {
-			class, _, _ := unstructured.NestedString(obj, "spec", sk.classField)
-			if !isCephBacked(sk.classKind, class) {
-				return
-			}
+		if sk.classKind != "" && backingOfClaim(kind, obj, cephClasses) != backingCeph {
+			return
 		}
 		note(namespace, kind+"/"+name, uid)
 		if sk.content != "" {

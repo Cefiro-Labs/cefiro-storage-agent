@@ -160,10 +160,10 @@ type scanRun struct {
 	// errors. Shipping a whole namespace's storage events to the SaaS because
 	// one PVC in it happens to be ours is not ours to do.
 	storage map[string]map[string]string
-	// classes is every storage class, Ceph-backed (true) or not, collected as
-	// the scan walks them: "<kind>/<class name>" -> Ceph-backed. scannedKinds
-	// lists every class before the objects that reference it, so one pass
-	// suffices.
+	// classes is every storage class and snapshot content, Ceph-backed (true)
+	// or not, collected as the scan walks them: "<kind>/<name>" -> Ceph-backed.
+	// scannedKinds lists every one before the objects that reference it, so one
+	// pass suffices.
 	classes map[string]bool
 	// failoverSeen is what this scan saw of mirroring failover's scope: the
 	// replication and fence classes, and the Driver namespaces.
@@ -334,8 +334,9 @@ func (r *scanRun) listKind(ctx context.Context, rec *listingRecorder, gvk schema
 
 			// A claim or snapshot that is not Ceph-backed is neither
 			// reported nor allowlisted (agent-data-scope criterion 8): this
-			// scan listed every class before it, so a class it did not see
-			// is no Ceph class and the object fails closed.
+			// scan listed every class and content before it, so an object of
+			// a class it did not see that records no Ceph driver of its own
+			// fails closed.
 			if scopedClaimKind(kind) && backingOfClaim(kind, resource.Object, r.classes) != backingCeph {
 				allReported = false
 				continue

@@ -13,7 +13,7 @@ var (
 // CephNativeFamilies exposes the native Ceph slot families so the inventory
 // test can register them on a private registry.
 func CephNativeFamilies() []prometheus.Collector {
-	return []prometheus.Collector{cephNativeSlotsInUse, cephNativeCallsAbandoned}
+	return []prometheus.Collector{cephNativeOperationSlots, cephNativeConnectSlots, cephNativeCallsAbandoned}
 }
 
 // DropReasons exposes the declared drop vocabulary to the inventory test.

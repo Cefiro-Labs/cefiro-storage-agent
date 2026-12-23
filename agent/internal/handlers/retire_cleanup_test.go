@@ -3,6 +3,7 @@ package handlers
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -206,6 +207,22 @@ func deadOfCSICluster(c *retireCluster) map[string]any { return c.objects["CephC
 
 func csiDelete(kind, name, uid string) *pb.GuardedDeleteResourceRequest {
 	return &pb.GuardedDeleteResourceRequest{ExpectedUid: uid, Resource: &pb.DeleteResourceRequest{Group: "csi.ceph.io", ApiVersion: "v1", Kind: kind, Namespace: "rook-ceph", Name: name}}
+}
+
+// A ClientProfile that names no connection is refused for that, whatever the
+// API server answers: there is no name to ask it for.
+func TestRetireAProfileWithoutAConnectionReadsNone(t *testing.T) {
+	freezeRetireClock(t)
+	c := csiCluster()
+	c.objects["ClientProfile"][0]["spec"] = map[string]any{}
+	c.listErr = map[string]error{"CephConnection": errors.New("timeout")}
+	result := HandleRetireDelete(context.Background(), "cmd", c, csiDelete("ClientProfile", "rook-ceph-b", "prof-uid"))
+	require.True(t, result.GetMutationNotStarted())
+	require.Contains(t, result.GetDeleteResourceResponse().GetError(), "names no CephConnection")
+	for _, list := range c.lists {
+		require.NotContains(t, list, "CephConnection")
+	}
+	require.Empty(t, c.deletes)
 }
 
 // The connection's cluster is proven dead, never the namespace it lives in:

@@ -158,11 +158,13 @@ func (e *Executor) checkLiveFSID(ctx context.Context, req *v1.MirrorPeeringReque
 	return session, nil
 }
 
+// truncate bounds s to n bytes without splitting a character: a protobuf
+// string must be valid UTF-8, or the whole answer cannot be sent.
 func truncate(s string, n int) string {
 	if len(s) <= n {
 		return s
 	}
-	return s[:n]
+	return strings.ToValidUTF8(s[:n], "")
 }
 
 func wipe(b []byte) {
