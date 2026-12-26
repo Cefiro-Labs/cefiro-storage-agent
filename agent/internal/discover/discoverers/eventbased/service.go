@@ -45,8 +45,11 @@ type EventBasedCephDiscoverer struct {
 	scanBytes *core.ByteBudget
 	// scope is what the full scans published for the event scan, the
 	// workload watchers, the watch path and logtail (scanScope): written by
-	// the full-scan goroutine, read lock-free by the others.
+	// the full-scan goroutine and, for single claims, by the watch path, read
+	// lock-free by the others.
 	scope atomic.Pointer[scanScope]
+	// claims journals the watch path's claim changes while a scan runs.
+	claims claimJournal
 	// cephCRStates holds, per Ceph CR UID, the state whose change queues a
 	// full scan (observeCephCR). Written by the CR watchers and the scan's
 	// listing, so it is guarded by cephCRMu.

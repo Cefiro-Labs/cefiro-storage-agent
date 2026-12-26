@@ -213,6 +213,8 @@ type scanRun struct {
 // set could not be emitted.
 func (d *EventBasedCephDiscoverer) runFullScan(ctx context.Context, emit func(*core.ChangeSet) error) (partial bool, err error) {
 	scanStart := time.Now()
+	d.claims.begin()
+	defer d.claims.end()
 	if err := d.reportCapacityClusters(ctx, emit); err != nil {
 		return false, err
 	}

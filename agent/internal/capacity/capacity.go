@@ -130,7 +130,7 @@ func Clusters(ctx context.Context, rm Reader) (capacitywire.Clusters, error) {
 // apiserver's watch cache (resourceVersion "0"): placement only needs a recent
 // Node set, not a quorum read of every Node on each collection.
 func NodeUIDs(ctx context.Context, rm kube.ResourceLister) (map[string]string, error) {
-	nodes, e := capacityList(ctx, rm, censusNodeGVK, kube.ListOptions{ResourceVersion: "0"})
+	nodes, e := capacityList(ctx, rm, censusNodeGVK, kube.ListOptions{ResourceVersion: "0", MetadataOnly: true})
 	if e != nil {
 		return nil, e
 	}
@@ -160,7 +160,7 @@ func Storage(ctx context.Context, rm Reader, namespace string, dump, metadata js
 			c.Cluster = cl
 		}
 	}
-	pods, e := capacityList(ctx, rm, censusPodGVK, kube.ListOptions{Namespace: namespace, LabelSelector: "app=rook-ceph-osd"})
+	pods, e := capacityList(ctx, rm, censusPodGVK, kube.ListOptions{Namespace: namespace, LabelSelector: "app=rook-ceph-osd", PlacementOnly: true})
 	if e != nil {
 		return c, e
 	}

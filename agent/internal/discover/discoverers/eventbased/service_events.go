@@ -184,7 +184,8 @@ const (
 	// therefore emits the row, which keeps the CR's status fresh between
 	// scans.
 	scanOnMaterialChange
-	// emitRowScanNewClaim emits the row and, on ADDED, also queues a scan. A
+	// emitRowScanNewClaim emits the row and, on ADDED, also queues a scan,
+	// except for a claim recordClaim can allowlist at once. A
 	// just-created PVC/VolumeSnapshot is absent from the last scan's storage
 	// allowlist (runFullScan rebuilds it per scan), so the ProvisioningFailed /
 	// CreateSnapshotError events that whole scope exists to surface do not
@@ -377,6 +378,9 @@ func (d *EventBasedCephDiscoverer) deliveredDeletionScans(gvk schema.GroupVersio
 // context is ctx.
 func (d *EventBasedCephDiscoverer) processResourceEvent(ctx context.Context, gvk schema.GroupVersionKind, obj *unstructured.Unstructured, eventType watch.EventType) {
 	scan, emit := d.upsertOutcome(gvk, obj, eventType)
+	if emit && gvk.Kind == claimKind && d.recordClaim(obj) {
+		scan = false
+	}
 	if scan {
 		d.TriggerFullScan()
 	}
@@ -519,9 +523,11 @@ func (d *EventBasedCephDiscoverer) handleResourceDeletion(ctx context.Context, g
 		Metadata: core.ChangeMetadata{ScanTime: time.Now(), ScanType: agentwire.ScanEvent, TotalChanges: len(deleted)},
 		Deleted:  deleted,
 	}
+	forgotten := gvk.Kind == claimKind && d.forgetClaim(obj)
 	// A DROPPED deletion always queues a scan: nothing else removes that row
-	// before the next periodic scan. A delivered one follows its kind's policy.
-	if !d.sendEvent(ctx, changeSet, core.ChangeTypeDeleted, "deletion", core.EventSourceWatch) || d.deliveredDeletionScans(gvk, obj) {
+	// before the next periodic scan. A delivered one follows its kind's policy,
+	// except a claim already taken out of the allowlist.
+	if !d.sendEvent(ctx, changeSet, core.ChangeTypeDeleted, "deletion", core.EventSourceWatch) || (!forgotten && d.deliveredDeletionScans(gvk, obj)) {
 		d.TriggerFullScan()
 	}
 }

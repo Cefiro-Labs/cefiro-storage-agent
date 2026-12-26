@@ -73,7 +73,8 @@ type scanScope struct {
 	// only the operator's pods. Published with rookNamespaces.
 	operatorOnly map[string][]labels.Selector
 	// storageObjects is namespace -> "<kind>/<name>" for the CEPH-BACKED
-	// PVCs / snapshots the scans saw, plus their cluster-scoped contents under
+	// PVCs / snapshots the scans saw (and the claims the watch recorded since,
+	// claim_allowlist.go), plus their cluster-scoped contents under
 	// "default". It is an allowlist, not just a scope: only these objects'
 	// events may leave a tenant namespace. Only the event scan and the
 	// on-demand log scope read it — the workload watchers must stay scoped to
@@ -223,9 +224,9 @@ var storageAllowlistSources = func() (out []struct{ kind, classKind, content str
 	return out
 }()
 
-// publishStorageScope publishes one scan's storage allowlist (objects) and
-// storage classes, on every scan that ran its sources, partial or not
-// (scan-cycle criterion 25). The allowlist is what this scan confirmed: the
+// publishStorageScope publishes one scan's storage allowlist (objects), with
+// the claim changes made while it ran, and storage classes, on every scan that
+// ran its sources, partial or not (scan-cycle criterion 25). The allowlist is what this scan confirmed: the
 // objects it listed and classified as Ceph-backed through the classes it
 // listed (docs/specs/agent-data-scope.md, criterion 7). A listing that failed
 // on its own narrows it to what the scan read before the failure, so a
@@ -238,9 +239,17 @@ var storageAllowlistSources = func() (out []struct{ kind, classKind, content str
 // it, since they only decide a claim's watch event (claimBacking). The snapshot
 // contents, which decide a snapshot whose class is gone, go the same way.
 func (d *EventBasedCephDiscoverer) publishStorageScope(objects map[string]map[string]string, classes map[string]bool, listed, cut map[string]bool) {
+	d.claims.mu.Lock()
+	defer d.claims.mu.Unlock()
+	// Only this publication and changeClaim write the allowlist, both under
+	// claims.mu.
+	cur := d.currentScope()
+	nextClasses := nextStorageClasses(cur.storageClasses, classes, listed)
+	objects = keepCutStorageObjects(objects, cur.storageObjects, cut)
+	d.claims.replay(objects, nextClasses)
 	d.updateScope(func(s *scanScope) {
-		s.storageObjects = keepCutStorageObjects(objects, s.storageObjects, cut)
-		s.storageClasses = nextStorageClasses(s.storageClasses, classes, listed)
+		s.storageObjects = objects
+		s.storageClasses = nextClasses
 	})
 }
 

@@ -289,9 +289,20 @@ func Data(change *v1.ResourceChange) map[string]interface{} {
 	}
 	return replaceNUL(change.GetData().AsMap()).(map[string]interface{})
 }
+
+// Validate refuses exactly the documents Decode refuses, without building the
+// document: a valid one, almost every one, is only scanned.
+func Validate(raw []byte) error {
+	if json.Valid(raw) {
+		return nil
+	}
+	_, err := Decode(raw)
+	return err
+}
+
 func JSON(change *v1.ResourceChange) ([]byte, error) {
 	if len(change.GetRawJson()) > 0 {
-		if _, err := Decode(change.RawJson); err != nil {
+		if err := Validate(change.RawJson); err != nil {
 			return nil, err
 		}
 		return withoutNUL(change.RawJson)

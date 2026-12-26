@@ -205,6 +205,9 @@ func derivedScope(t *testing.T) map[string]scopeRow {
 		note("watch", drainChanges(d), agentwire.ScanEvent)
 	}
 
+	// The DELETED above took the claim out of the allowlist
+	// (scan-cycle criterion 24); it still exists, so the next scan restores it.
+	scanOnce(t, context.Background(), d, func(*core.ChangeSet) error { return nil })
 	d.scanEvents(context.Background())
 	events := drainChanges(d)
 	note("events", events, agentwire.ScanEvent)

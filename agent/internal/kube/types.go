@@ -22,6 +22,11 @@ type ListOptions struct {
 	// nothing else. For walks that classify by name and labels (the full
 	// scan's operator walk). Lists only; a watch ignores it.
 	MetadataOnly bool
+	// PlacementOnly lists core/v1 Pods only, keeping of each what says where it
+	// runs: name, namespace, labels, deletionTimestamp, spec.nodeName and
+	// status.phase. The typed client asks for protobuf, so a page of large pods
+	// costs far less to read than as unstructured JSON. Lists only.
+	PlacementOnly bool
 	// MaxBytes bounds a listing that follows continue tokens (not
 	// SinglePage): the page that takes its count past MaxBytes ends it with a
 	// *ListBudgetError, and no further page is read. The count is what

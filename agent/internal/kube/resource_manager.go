@@ -330,10 +330,15 @@ func (rm *ResourceManager) ListResources(ctx context.Context, gvk schema.GroupVe
 	listOpts := options.MetaV1ListOptions()
 	rm.logger.Debug("Listing resources", "gvk", gvk.String(), "namespace", options.Namespace, "selector", listOpts.LabelSelector)
 	listPage := dr.List
+	if options.PlacementOnly && options.MetadataOnly {
+		return nil, fmt.Errorf("PlacementOnly and MetadataOnly cannot both be set for GVK %s", gvk.String())
+	}
 	if options.MetadataOnly {
 		if listPage, err = rm.metadataLister(gvk, options.Namespace, dr); err != nil {
 			return nil, fmt.Errorf("error getting the metadata interface for GVK %s for ListResources: %w", gvk.String(), err)
 		}
+	} else if options.PlacementOnly && gvk == corePodGVK {
+		listPage = rm.podPlacementLister(options.Namespace)
 	}
 	var list *unstructured.UnstructuredList
 	if options.SinglePage {
@@ -343,6 +348,9 @@ func (rm *ResourceManager) ListResources(ctx context.Context, gvk schema.GroupVe
 	}
 	if err != nil {
 		return nil, fmt.Errorf("error listing resources GVK %s in namespace '%s': %w", gvk.String(), options.Namespace, err)
+	}
+	if list == nil {
+		return nil, fmt.Errorf("error listing resources GVK %s in namespace '%s': %w", gvk.String(), options.Namespace, ErrNilPage)
 	}
 
 	rm.logger.Debug("Found resources", "gvk", gvk.String(), "namespace", options.Namespace, "count", len(list.Items))
