@@ -6,6 +6,29 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-26
+
+### Changed
+
+- **Claim discovery:** Adding or deleting a Ceph-backed `PersistentVolumeClaim` updates the storage allowlist incrementally instead of triggering a full cluster rescan, including changes that arrive while a scan is running.
+- **Capacity census:** OSD pod placement reads use typed protobuf listings and keep only placement fields; node UID lookups use metadata-only listings.
+- **Kubernetes API keepalive:** Detects dropped HTTP/2 connections to the Kubernetes API server in 20 s instead of 45 s.
+- **Documentation:** Updated the repository README with installation guidance, status badges, and architecture overview.
+
+### Fixed
+
+- **Node and CSI mount maintenance:**
+  - Re-reads Kubernetes and Ceph state after a lost answer instead of stalling an active step, cordon verification, node restore, or cancellation.
+  - Bounds every maintenance action (35 s, 50 s on start) and journal checkpoint write (5 s) so a hanging read finishes cleanly before the caller times out.
+  - Shares status reads per target so panel polls do not block active steps, Finish, or Cancel, and re-reads the journal if a status check times out.
+  - Allows a maintenance whose cancellation stopped to restart cancellation cleanly.
+- **RBD mirroring and failover:** Reads mirror replayer connections where Ceph reports them, and avoids retrying pool or replication patches once the object's spec changed or deletion started.
+- **Command results and backpressure:** Preserves mutation outcomes when the result queue is saturated, re-reads Ceph after an unknown outcome, and returns a consistent `agent busy:` prefix so callers distinguish load shedding from unsupported commands.
+- **Volume inventory:** Keeps volumes whose `StorageClass` was deleted in the inventory by falling back to the claim's recorded storage-provisioner annotation when the class is absent.
+- **Object store ownership:** Recognizes buckets and users managed by peer `CephObjectStore` instances sharing the same zone before allowing RGW mutations.
+- **Native Ceph metrics:** Reads native operation-slot gauges at scrape time.
+- **Shared protocol (`protocol/`):** Refined OSD retirement planning, failover plan construction, placement-group inventory parsing, and resource JSON validation.
+
 ## [1.0.0] - 2026-12-20
 
 The first release of Cefiro Storage Agent. It replaces the releases published as Cefiro Agent before the rename. The image, the chart, the namespace and the credentials Secret have new names, so install it as a new agent instead of upgrading an old one.
@@ -26,5 +49,6 @@ The first release of Cefiro Storage Agent. It replaces the releases published as
 - **Runtime-only image:** It runs as the fixed user `65532` and ships no account tools.
 - **Signed artifacts:** The image and the chart are signed with Cosign. The image carries an SBOM and provenance.
 
-[Unreleased]: https://github.com/Cefiro-Labs/cefiro-storage-agent/compare/v1.0.0...HEAD
+[Unreleased]: https://github.com/Cefiro-Labs/cefiro-storage-agent/compare/v1.1.0...HEAD
+[1.1.0]: https://github.com/Cefiro-Labs/cefiro-storage-agent/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/Cefiro-Labs/cefiro-storage-agent/releases/tag/v1.0.0
