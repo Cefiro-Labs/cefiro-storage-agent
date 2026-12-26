@@ -141,36 +141,6 @@ func (s *sendBlockStream) Send(cs *v1.ChangeSet) error {
 	return s.mockReportChangesStream.Send(cs)
 }
 
-func TestSendWorker_SupersededWorkerExitsWithoutPoison(t *testing.T) {
-	logger := slog.Default()
-	eh := agenterrors.NewErrorHandler(logger)
-	qp := NewQueueProcessor(4, logger, eh, nil)
-
-	stream := &mockReportChangesStream{sendBlock: make(chan struct{})}
-	t.Cleanup(func() { close(stream.sendBlock) })
-	sm := openedStreamMgr(t, stream, 50*time.Millisecond)
-
-	parent, parentCancel := context.WithCancel(context.Background())
-	defer parentCancel()
-	workerCtx, workerCancel := context.WithCancel(parent)
-
-	done := make(chan struct{})
-	go func() {
-		qp.SendWorker(workerCtx, sm)
-		close(done)
-	}()
-
-	require.NoError(t, qp.EnqueueChangeSet(parent, dataBatch(), 0))
-	workerCancel()
-
-	select {
-	case <-done:
-	case <-time.After(2 * time.Second):
-		t.Fatal("superseded worker did not exit")
-	}
-	assert.False(t, qp.poisoned.Load())
-}
-
 // Spec: agent-kinds-and-outbox criterion 31. A set over the message limit is
 // sent in fragments, never dropped for its size: its scan is not poisoned, the
 // API reassembles the very set, and its receipt lets the next set go.

@@ -2,7 +2,6 @@ package nodemaintenance
 
 import (
 	"encoding/json"
-	"strings"
 	"testing"
 
 	"github.com/Cefiro-Labs/cefiro-storage-agent/protocol/nodemaint"
@@ -160,5 +159,4 @@ func TestCordonRefusesANodeThatChangedSinceThePlan(t *testing.T) {
 			require.Equal(t, nodemaint.PhaseCordoning, st.Phase)
 		})
 	}
-	_ = strings.ToLower
 }

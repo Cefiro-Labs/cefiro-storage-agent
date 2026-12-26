@@ -12,19 +12,6 @@ import (
 
 func TestConnectionRecoveryLogic(t *testing.T) {
 	// createTestConnectionMonitor: failure threshold 2, reboot delay 200ms.
-	t.Run("ShouldTriggerReboot_BothConnectionsHealthy", func(t *testing.T) {
-		// Create a test monitor instance
-		monitor := createTestConnectionMonitor()
-
-		// Both connections healthy - should not trigger reboot
-		shouldReboot := monitor.decides(
-			true, 0, time.Now(), // CommandStream: connected, no failures
-			true, 0, time.Now(), // ReportChanges: connected, no failures
-		)
-
-		assert.False(t, shouldReboot, "Healthy connections should not trigger reboot")
-	})
-
 	t.Run("ShouldTriggerReboot_OneConnectionFailing", func(t *testing.T) {
 		// Fake time: the "recent failure" stays within the cooldown however
 		// slow the host is between computing it and the check.

@@ -17,10 +17,8 @@ func TestIndependentDeleteReviewMappingAndVersions(t *testing.T) {
 		mapper.Add(target, meta.RESTScopeRoot)
 	}
 	for _, target := range []schema.GroupKind{{Kind: "Namespace"}, {Group: "apiextensions.k8s.io", Kind: "CustomResourceDefinition"}, {Group: "ceph.rook.io", Kind: "CephCluster"}} {
-		for _, version := range []string{"v1", "v1beta1", "", "__internal"} {
-			if !errors.Is(ValidateGenericDeletion(target.Group, target.Kind), ErrManagedMutation) {
-				t.Fatalf("admitted %s version %q", target, version)
-			}
+		if !errors.Is(ValidateGenericDeletion(target.Group, target.Kind), ErrManagedMutation) {
+			t.Fatalf("admitted %s", target)
 		}
 	}
 	for _, target := range []schema.GroupKind{

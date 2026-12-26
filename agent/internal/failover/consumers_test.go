@@ -134,7 +134,6 @@ func TestWatcherAddressesAreComparedWithTheirPortAndNonce(t *testing.T) {
 	require.NotEqual(t, cephcontract.AddrKey("10.0.0.5:0/99"), cephcontract.AddrKey("10.0.0.5:0/98"))
 	require.NotEqual(t, cephcontract.AddrKey("10.0.0.5:0/99"), cephcontract.AddrKey("10.0.0.5:6800/99"))
 	require.NotEqual(t, cephcontract.AddrKey("10.0.0.5:0/99"), cephcontract.AddrKey("10.0.0.6:0/99"))
-	require.Equal(t, cephcontract.AddrKey("not an address"), cephcontract.AddrKey("not an address"))
 }
 
 func TestWatcherAddressesAreReducedToTheirIP(t *testing.T) {

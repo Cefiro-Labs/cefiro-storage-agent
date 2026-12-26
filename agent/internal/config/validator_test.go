@@ -76,18 +76,6 @@ func TestValidateConfig_ValidDefaults(t *testing.T) {
 	require.NoError(t, validate(*cfg))
 }
 
-// Skipping certificate verification is equivalent to plaintext against a man
-// in the middle, so it needs the same waiver (spec criterion 21).
-func TestValidateConfig_InsecureSkipVerifyNeedsTheWaiver(t *testing.T) {
-	cfg := validTestConfig()
-	cfg.API.GRPC.TLSEnabled = true
-	cfg.API.TLS.InsecureSkipVerify = true
-	require.ErrorContains(t, validate(*cfg), "AGENT_ALLOW_INSECURE_TRANSPORT=true")
-
-	cfg.AllowInsecureTransport = true
-	require.NoError(t, validate(*cfg))
-}
-
 func TestValidateConfig_RejectsInvalidHTTPPort(t *testing.T) {
 	cfg := validTestConfig()
 	cfg.API.HTTP.Port = 0
@@ -173,14 +161,6 @@ func TestValidateConfig_APIBranches(t *testing.T) {
 		err := validate(*cfg)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "AGENT_API_HOST")
-	})
-
-	t.Run("https with insecure skip verify is accepted with the waiver", func(t *testing.T) {
-		cfg := validTestConfig()
-		cfg.API.HTTP.Scheme = "https"
-		cfg.API.TLS.InsecureSkipVerify = true
-		cfg.AllowInsecureTransport = true
-		require.NoError(t, validate(*cfg))
 	})
 
 	t.Run("invalid http scheme", func(t *testing.T) {

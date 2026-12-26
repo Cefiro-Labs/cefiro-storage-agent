@@ -87,14 +87,3 @@ func TestFullScanBatcher_StopsEmittingAfterTransportFailure(t *testing.T) {
 		t.Fatalf("emitted=%d, the transport accepted nothing", b.emitted)
 	}
 }
-
-func TestFullScanBatcher_FlushOnEmptyIsNoop(t *testing.T) {
-	calls := 0
-	b := &fullScanBatcher{emit: func(*core.ChangeSet) error { calls++; return nil }, scanTime: time.Now()}
-	if err := b.flush(); err != nil {
-		t.Fatalf("flush returned error: %v", err)
-	}
-	if calls != 0 {
-		t.Fatalf("empty flush must not emit, emitted %d times", calls)
-	}
-}

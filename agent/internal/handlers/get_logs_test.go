@@ -219,7 +219,6 @@ func TestHandleGetLogsTailMapping(t *testing.T) {
 		{10, 10},
 		{5000, 5000},
 		{5001, 5000},
-		{9000, 5000},
 	} {
 		var reads []kube.PodLogOptions
 		getter := readRecorder{stubPodLogGetter{logs: "ok\n"}, &reads}

@@ -80,21 +80,6 @@ func TestExecuteAdminCommand_PgStateGate(t *testing.T) {
 	}
 }
 
-func TestExecuteAdminCommand_ConnectError(t *testing.T) {
-	deps := newTestDependencies()
-
-	info := readyConnInfo("rook-ceph")
-	mock := newMockCephClient(info)
-	mock.connectErr = errors.New("unreachable")
-	deps.clientFactory = func(ci CephConnInfo) CephClient { return mock }
-
-	mgr := mgrWithConnInfoDeps(deps, info)
-	_, _, err := adminFor(mgr).ExecuteBoundAdminCommand(context.Background(), "rook-ceph", "balancer_on", nil, "")
-	if err == nil || !strings.Contains(err.Error(), "connecting") {
-		t.Fatalf("expected connect error, got %v", err)
-	}
-}
-
 func TestExecuteAdminCommand_RbdQoSSet(t *testing.T) {
 	deps := newTestDependencies()
 

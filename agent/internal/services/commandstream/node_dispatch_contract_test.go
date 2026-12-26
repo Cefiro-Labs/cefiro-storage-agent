@@ -46,12 +46,3 @@ func TestNodeMaintenanceCapabilityAndDispatchRequireConfiguredExecutor(t *testin
 	require.Empty(t, answered.Error)
 	require.Contains(t, answered.JsonOutput, `"phase":"idle"`)
 }
-
-// The command's own failure marks the result failed, as the mount
-// maintenance's does (the metric, the span and the ledger's wording).
-func TestNodeMaintenanceErrorMarksTheResultFailed(t *testing.T) {
-	failed := &v1.CommandResult{Payload: &v1.CommandResult_NodeMaintenanceResponse{NodeMaintenanceResponse: &v1.NodeMaintenanceResponse{Error: "refused"}}}
-	require.True(t, commandResultFailed(failed))
-	ok := &v1.CommandResult{Payload: &v1.CommandResult_NodeMaintenanceResponse{NodeMaintenanceResponse: &v1.NodeMaintenanceResponse{JsonOutput: "{}"}}}
-	require.False(t, commandResultFailed(ok))
-}

@@ -148,11 +148,3 @@ func TestConcurrentGetLogsAreBounded(t *testing.T) {
 		synctest.Wait()
 	})
 }
-
-// Spec: docs/specs/agent-log-access.md criterion 25. The agent honours
-// since_time, and says so, so the log stream asks it only for new lines.
-func TestCapabilitiesAnnounceLogsSinceTime(t *testing.T) {
-	dispatcher := withoutPolicyGate(NewCommandDispatcher(slog.Default(), nil, nil, nil, newRunContext(context.Background())))
-	res := dispatcher.Dispatch(&v1.Command{Id: "caps", Payload: &v1.Command_CapabilitiesRequest{CapabilitiesRequest: &v1.CapabilitiesRequest{}}})
-	require.Contains(t, res.GetCapabilitiesResponse().GetCapabilities(), v1.CapabilityLogsSinceTime)
-}

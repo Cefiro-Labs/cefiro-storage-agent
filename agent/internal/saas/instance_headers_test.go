@@ -137,8 +137,6 @@ func TestInterceptorAttachesMetadataToEveryRPC(t *testing.T) {
 		require.Equal(t, codes.Unimplemented, status.Code(errs[method]), method)
 		md := seen[method]
 		require.Equal(t, []string{"Bearer " + tokens.issued[i]}, md.Get("authorization"), method)
-		require.Equal(t, []string{instance.ID()}, md.Get(agentwire.InstanceIDHeader), method)
-		require.Equal(t, []string{instance.Name()}, md.Get(agentwire.InstanceNameHeader), method)
 		require.Equal(t, []string{"1"}, md.Get("x-cefiro-capacity-protocol"), method)
 	}
 

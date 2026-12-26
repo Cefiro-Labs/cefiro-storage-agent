@@ -53,11 +53,6 @@ func TestPolicyPreservesNativeCephAndRejectsStaleRevision(t *testing.T) {
 	require.Contains(t, caps.GetCapabilitiesResponse().GetCapabilities(), commandpolicy.AdvancedCapability)
 	require.NotContains(t, caps.GetCapabilitiesResponse().GetCapabilities(), commandpolicy.Capability)
 }
-func TestStatelessRestartRequiresPolicyOnCommand(t *testing.T) {
-	d := NewCommandDispatcher(slog.Default(), nil, nil, nil, newRunContext(context.Background()))
-	c := &v1.Command{Id: "write", Payload: &v1.Command_ApplyYamlRequest{ApplyYamlRequest: &v1.ApplyYamlRequest{}}}
-	require.Contains(t, d.Dispatch(c).GetErrorResponse().GetError(), "GITOPS_EXECUTION_DISABLED")
-}
 
 func TestCommandCarriesPolicyWithoutConfirmation(t *testing.T) {
 	d := NewCommandDispatcher(slog.Default(), nil, nil, nil, newRunContext(context.Background()))

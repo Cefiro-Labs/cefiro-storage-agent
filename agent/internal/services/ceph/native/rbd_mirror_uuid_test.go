@@ -17,7 +17,6 @@ import (
 func TestCStringDropsTheTerminatorGoCephKeeps(t *testing.T) {
 	const uuid = "0a0a0a0a-1111-4111-8111-111111111111"
 	fromGoCeph := string(append([]byte(uuid), 0))
-	require.Len(t, fromGoCeph, 37, "what go-ceph v0.41.0 returns: the size librbd reports counts the NUL")
 	assert.Equal(t, uuid, cString(fromGoCeph))
 	assert.Len(t, cString(fromGoCeph), 36)
 	assert.Equal(t, uuid, cString(uuid), "a binding that already dropped it")

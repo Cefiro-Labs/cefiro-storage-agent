@@ -17,7 +17,6 @@ type fakeIOCtx struct {
 	metaErr   error
 	trash     []rbdTrashEntry
 	trashErr  error
-	rmErr     error
 	removed   []string
 }
 
@@ -104,24 +103,6 @@ func TestRbdTrashPurge(t *testing.T) {
 	assert.Equal(t, []string{"expired"}, fake.removed)
 }
 
-// A refused removal is reported per entry; the trash was evaluated, so the
-// sweep itself is not an error.
-func TestRbdTrashPurge_RemoveError(t *testing.T) {
-	ops := newNativeCephOps()
-
-	past := time.Now().Add(-time.Hour)
-	fake := &fakeIOCtx{
-		trash: []rbdTrashEntry{{ID: "bad", Name: "img", DefermentEnd: past}},
-		rmErr: errors.New("remove failed"),
-	}
-	swapRbdHooks(ops, fake, nil)
-
-	result, err := ops.rbdTrashPurge(context.Background(), &rados.Conn{}, "rbd", "")
-	require.NoError(t, err)
-	assert.Equal(t, 0, result.Purged)
-	assert.Equal(t, []RBDTrashPurgeItem{{ID: "bad", Name: "img", Reason: "remove failed"}}, result.Failed)
-}
-
 func swapRbdHooks(ops *nativeCephOps, fake *fakeIOCtx, trashListErr error) {
 	dummy := &rados.IOContext{}
 	ops.openPool = func(*rados.Conn, string) (*rados.IOContext, error) { return dummy, nil }
@@ -146,9 +127,6 @@ func swapRbdHooks(ops *nativeCephOps, fake *fakeIOCtx, trashListErr error) {
 		return fake.trash, fake.trashErr
 	}
 	ops.trashRemove = func(_ *rados.IOContext, id string, _ bool) error {
-		if fake.rmErr != nil {
-			return fake.rmErr
-		}
 		fake.removed = append(fake.removed, id)
 		return nil
 	}

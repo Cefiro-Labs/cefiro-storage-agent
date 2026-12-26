@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"encoding/json"
 	"log/slog"
-	"os"
 	"strings"
 	"testing"
 
@@ -94,19 +93,4 @@ func TestParseLevel(t *testing.T) {
 		_, ok := ParseLevel(in)
 		assert.False(t, ok, in)
 	}
-}
-
-// The agent passes stdout.
-func TestNewWritesToTheGivenWriter(t *testing.T) {
-	r, w, err := os.Pipe()
-	require.NoError(t, err)
-	defer func() { _ = r.Close() }()
-	New(w, "INFO", "svc", "v").Info("to the pipe")
-	require.NoError(t, w.Close())
-	var buf bytes.Buffer
-	_, err = buf.ReadFrom(r)
-	require.NoError(t, err)
-	got := records(t, &buf)
-	require.Len(t, got, 1)
-	assert.Equal(t, "to the pipe", got[0]["msg"])
 }

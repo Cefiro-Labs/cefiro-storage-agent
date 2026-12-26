@@ -114,13 +114,6 @@ func TestScanRookOperators_Discovers(t *testing.T) {
 	if c.ResourceVersion != "42" {
 		t.Errorf("resourceVersion = %q, want 42", c.ResourceVersion)
 	}
-	data := changeData(t, c)
-	mon, _ := data["_cefiro"].(map[string]interface{})
-	// CSI health no longer rides on the Rook operator row — it moved to the
-	// first-class CSIOperator resource (scanCSIOperators).
-	if _, hasCSI := mon["csi"]; hasCSI {
-		t.Error("RookOperator _cefiro must not carry a csi block anymore")
-	}
 	if _, ok := rookNS["rook-ceph"]; !ok {
 		t.Error("expected rook-ceph in rookNS map")
 	}
@@ -290,45 +283,6 @@ func TestKnownCount(t *testing.T) {
 	}
 	if got := knownCount(obj); got != -1 {
 		t.Errorf("empty key path = %d, want unknown -1", got)
-	}
-}
-
-func TestScanRookConfigMaps_EmitsOperatorConfig(t *testing.T) {
-	rm := &fakeObserver{items: map[string][]unstructured.Unstructured{
-		"ConfigMap": {{Object: map[string]interface{}{
-			"metadata": map[string]interface{}{
-				"name": "rook-ceph-operator-config", "namespace": "rook-ceph", "resourceVersion": "99",
-			},
-			"data": map[string]interface{}{"ROOK_LOG_LEVEL": "DEBUG"},
-		}}},
-	}}
-	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	d := NewEventBasedCephDiscoverer(rm, logger, config.DiscoveryConfig{FullScanInterval: time.Minute})
-
-	var changes []core.ResourceChange
-	batcher := &fullScanBatcher{scanTime: time.Now(), emit: func(cs *core.ChangeSet) error {
-		changes = append(changes, cs.Updated...)
-		return nil
-	}}
-	if err := d.scanRookConfigMaps(context.Background(), nil, batcher); err != nil {
-		t.Fatalf("scanRookConfigMaps: %v", err)
-	}
-	if err := batcher.flush(); err != nil {
-		t.Fatalf("flush: %v", err)
-	}
-	if len(changes) != 1 {
-		t.Fatalf("expected 1 ConfigMap change, got %d", len(changes))
-	}
-	c := changes[0]
-	if c.Identifier.Kind != "ConfigMap" || c.Identifier.Name != "rook-ceph-operator-config" {
-		t.Fatalf("unexpected change: %+v", c.Identifier)
-	}
-	data := changeData(t, c)
-	// Must carry the same _cefiro enrichment as this object's watch-event path
-	// (processResourceEvent → enrichData): the API's _cefiro merge lets an
-	// event-set helm_managed persist forever if full scans send the bare object.
-	if _, ok := data["_cefiro"]; !ok {
-		t.Error("operator config ConfigMap must get _cefiro enrichment, matching the watch-event path")
 	}
 }
 

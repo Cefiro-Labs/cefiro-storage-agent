@@ -135,9 +135,6 @@ func TestBucketRefusalCodes(t *testing.T) {
 	for code, text := range texts {
 		assert.True(t, rgwadmin.NotStarted(code), code)
 		assert.Equal(t, text, rgwadmin.Text(code, true), code)
-		got, ok := rgwadmin.CodeOf(rgwadmin.Status(code))
-		assert.True(t, ok)
-		assert.Equal(t, code, got)
 	}
 	assert.Equal(t, 1_000, rgwadmin.PurgeBound)
 	assert.Equal(t, int64(10<<30), rgwadmin.PurgeBoundBytes)

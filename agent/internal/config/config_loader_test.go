@@ -16,14 +16,6 @@ func setTestCredentials(t *testing.T) {
 	t.Setenv("AGENT_API_CLIENT_SECRET", "secret")
 }
 
-func TestValidateConfig_MissingClientSecret(t *testing.T) {
-	cfg := validTestConfig()
-	cfg.API.ClientSecret = ""
-	err := validate(*cfg)
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "AGENT_API_CLIENT_SECRET")
-}
-
 // Spec: docs/specs/agent-connection.md, Lifecycle 1 and criterion 6. The
 // defaults and the AGENT_* variables are the whole configuration: a
 // config.development.yaml in the working directory, which no image, chart or

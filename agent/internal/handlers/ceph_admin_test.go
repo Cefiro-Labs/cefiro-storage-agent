@@ -100,41 +100,6 @@ func TestHandleCephAdminCommand_Success(t *testing.T) {
 	assert.Equal(t, "ok", resp.GetStatus())
 }
 
-// Evidence types as the executor wraps them: not started, and an error raised
-// after a mutating step, which says it is not "not started".
-type notStartedErr struct{ error }
-
-func (notStartedErr) MutationNotStarted() bool { return true }
-
-type afterMutationErr struct{ error }
-
-func (e afterMutationErr) Unwrap() error          { return e.error }
-func (afterMutationErr) MutationNotStarted() bool { return false }
-
-// mutation_not_started follows the outermost evidence: a not-started refusal
-// of a later step, wrapped as raised after a mutation, is not reported as
-// "nothing was executed" (docs/specs/ceph-admin-operations.md, criterion 18).
-// This pins the handler's outermost lookup with stand-in evidence types;
-// TestHandleCephAdminCommand_MutationMarkWinsWithTheExecutorsEvidence runs
-// the executor's own.
-func TestHandleCephAdminCommand_OutermostEvidenceWins(t *testing.T) {
-	req := &pb.CephAdminCommandRequest{Namespace: "rook-ceph", Operation: "rbd_snap_rm"}
-	for name, tc := range map[string]struct {
-		err        error
-		notStarted bool
-	}{
-		"not started":                 {notStartedErr{errors.New("capacity exhausted")}, true},
-		"after a mutation":            {afterMutationErr{notStartedErr{errors.New("capacity exhausted")}}, false},
-		"no evidence":                 {errors.New("permission denied"), false},
-		"wrapped not-started refusal": {fmt.Errorf("refused: %w", notStartedErr{errors.New("access denied")}), true},
-	} {
-		t.Run(name, func(t *testing.T) {
-			result := HandleAdminCommand(context.Background(), "cmd-6", req, stubCephAdmin{err: tc.err}, nil, slog.Default())
-			assert.Equal(t, tc.notStarted, result.GetMutationNotStarted())
-		})
-	}
-}
-
 // Criterion 18 (ceph-admin-operations), end to end with the evidence the
 // Ceph executor raises (cephcontract): a mark that a mutating step ran wins
 // over not-started evidence in the same error, in either order of wrapping,

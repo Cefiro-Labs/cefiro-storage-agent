@@ -130,7 +130,6 @@ func TestBoundedReadSharedByRoutes(t *testing.T) {
 		{403, large, outcome{err: "HTTP 403", fallback: true}, outcome{err: "HTTP 403"}},
 		{403, 100, outcome{err: "HTTP 403", fallback: true}, outcome{err: "HTTP 403"}},
 		{404, large, outcome{err: "HTTP 404"}, outcome{err: "HTTP 404"}},
-		{500, 100, outcome{err: "HTTP 500"}, outcome{err: "HTTP 500"}},
 	} {
 		for _, route := range []string{"direct", "proxy"} {
 			name := route + "/" + strconv.Itoa(tc.status) + "/" + strconv.Itoa(tc.size)

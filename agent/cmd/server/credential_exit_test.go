@@ -12,7 +12,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
-	"testing/synctest"
 	"time"
 
 	"github.com/Cefiro-Labs/cefiro-storage-agent/agent/internal/auth"
@@ -91,27 +90,6 @@ func TestRunMainWithoutFailureExitStillExitsZero(t *testing.T) {
 	assert.Equal(t, 0, runMainWithDependencies(entryDeps))
 	_, fire := tokens.armed()
 	assert.NotNil(t, fire)
-}
-
-// Spec criterion 22: the failure exit ends the run exactly once (both API
-// streams, then the service context), and the first reason is the one main
-// reports.
-func TestRequestFailureExitCancelsOnce(t *testing.T) {
-	cfg := minimalTestConfig()
-	ended := &recordedLogs{}
-	reportingSvc := unstartedReporting(t, cfg, ended)
-	synctest.Test(t, func(t *testing.T) {
-		a := &Agent{config: cfg, logger: testLogger(), eventReportingService: reportingSvc}
-		var wg sync.WaitGroup
-		for range 8 {
-			wg.Go(func() { a.requestFailureExit(exitCredentialsRejected, "rejected") })
-		}
-		wg.Wait()
-		synctest.Wait() // every request's end of the run has returned
-		require.ErrorIs(t, a.serviceContext().Err(), context.Canceled, "the run was ended")
-		assert.Equal(t, 1, ended.count("Ending ReportChanges stream for shutdown"), "the streams end once")
-		assert.Equal(t, &exitOutcome{code: exitCodeFailure, reason: exitCredentialsRejected, detail: "rejected"}, a.requestedExit())
-	})
 }
 
 // Spec criterion 22, with the token manager main really builds

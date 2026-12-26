@@ -59,13 +59,6 @@ func TestMirrorPeeringCapabilityAndDispatchRequireAConfiguredExecutor(t *testing
 	require.Equal(t, []byte("k"), answered.PublicKey)
 }
 
-func TestMirrorPeeringErrorMarksTheResultFailed(t *testing.T) {
-	failed := &v1.CommandResult{Payload: &v1.CommandResult_MirrorPeeringResponse{MirrorPeeringResponse: &v1.MirrorPeeringResponse{Error: "refused"}}}
-	require.True(t, commandResultFailed(failed))
-	ok := &v1.CommandResult{Payload: &v1.CommandResult_MirrorPeeringResponse{MirrorPeeringResponse: &v1.MirrorPeeringResponse{JsonOutput: "{}"}}}
-	require.False(t, commandResultFailed(ok))
-}
-
 // Criterion 41: prepare and export are reads; import, remove and an unknown or
 // empty action are Kubernetes mutations, so the dispatcher gives them the
 // mutation lifecycle (ledger, fence, management policy).

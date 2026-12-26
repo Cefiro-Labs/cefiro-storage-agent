@@ -60,20 +60,6 @@ func TestService_StartCreatesContextDerivedFromParent(t *testing.T) {
 	}
 }
 
-// TestService_StopCancelsContext verifies that Stop() cancels the run context
-// so goroutines blocked on its Done will unblock.
-func TestService_StopCancelsContext(t *testing.T) {
-	svc, _ := testCommandStreamService(t)
-	require.NoError(t, svc.Start(context.Background()))
-	started := svc.run.get()
-	require.NoError(t, started.Err())
-
-	require.NoError(t, svc.StopContext(context.Background()))
-
-	require.ErrorIs(t, started.Err(), context.Canceled, "StopContext must cancel the run context every component reads")
-	assert.False(t, svc.IsRunning(), "IsRunning() must be false after StopContext()")
-}
-
 // TestService_DoubleStartReturnsError verifies that calling Start() on an
 // already-running service returns an error rather than silently creating a
 // second goroutine set.

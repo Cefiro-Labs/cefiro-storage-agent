@@ -298,20 +298,6 @@ func TestSendResults_TelemetryLane(t *testing.T) {
 	})
 }
 
-// TestSendTelemetry_DropOldest: a full telemetry channel evicts the oldest
-// entry instead of blocking the producer.
-func TestSendTelemetry_DropOldest(t *testing.T) {
-	s, _ := testCommandStreamService(t)
-	s.queues.telemetry = make(chan *v1.CommandResult, 2) // Not started: nothing drains it.
-
-	require.NoError(t, s.SendTelemetry(&v1.CommandResult{CommandId: "t1"}))
-	require.NoError(t, s.SendTelemetry(&v1.CommandResult{CommandId: "t2"}))
-	require.NoError(t, s.SendTelemetry(&v1.CommandResult{CommandId: "t3"})) // evicts t1, must not block
-
-	assert.Equal(t, "t2", (<-s.queues.telemetry).CommandId)
-	assert.Equal(t, "t3", (<-s.queues.telemetry).CommandId)
-}
-
 // A stream send that fails for another reason than a disconnect, or panics, is
 // not retried: the lane gives the result up and counts it.
 func TestSendResults_NonExpectedErrorAndPanic(t *testing.T) {

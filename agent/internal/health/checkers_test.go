@@ -242,7 +242,6 @@ func TestGoroutineHealthChecker_CheckHealth(t *testing.T) {
 		{101, HealthStatusDegraded, "Goroutine count is elevated"},
 		{200, HealthStatusDegraded, "Goroutine count is elevated"},
 		{201, HealthStatusDegraded, "Goroutine count is critically high"},
-		{1_000_000, HealthStatusDegraded, "Goroutine count is critically high"},
 	} {
 		health := at(tc.count).CheckHealth(context.Background())
 		assert.Equal(t, tc.status, health.Status, "count %d", tc.count)

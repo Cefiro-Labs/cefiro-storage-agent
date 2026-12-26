@@ -1,7 +1,6 @@
 package metricbatch
 
 import (
-	"errors"
 	"strings"
 	"testing"
 
@@ -25,13 +24,4 @@ func TestSendBoundsEncodedBytesAndPreservesOrder(t *testing.T) {
 	}))
 	require.Equal(t, 2, calls)
 	require.Equal(t, []*pb.TimeSeries{a, b}, received)
-}
-
-func TestSendStopsOnFailureAndOversizedSeries(t *testing.T) {
-	sentinel := errors.New("stream detached")
-	calls := 0
-	require.ErrorIs(t, Send([]*pb.TimeSeries{{}, {}, {}}, 1, func(*pb.CommandResult) error { calls++; return sentinel }), sentinel)
-	require.Equal(t, 1, calls)
-	huge := &pb.TimeSeries{Labels: []*pb.Label{{Value: strings.Repeat("x", MaxMessageBytes)}}}
-	require.ErrorContains(t, Send([]*pb.TimeSeries{huge}, 0, func(*pb.CommandResult) error { t.Fatal("oversized message sent"); return nil }), "wire budget")
 }

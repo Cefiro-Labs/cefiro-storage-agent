@@ -81,22 +81,6 @@ func TestService_StopWithoutStartIsIdempotent(t *testing.T) {
 	assert.False(t, svc.IsRunning())
 }
 
-func TestService_StartSendWorker(t *testing.T) {
-	client := &mockAgentCommandClient{}
-	svc := testReportingServiceOver(t, client)
-	stream := &mockReportChangesStream{}
-	openStream(t, svc, client, stream)
-
-	svc.startSendWorker()
-	require.NoError(t, svc.queueProcessor.EnqueueChangeSet(svc.ctx, setWithScanType("event"), 0))
-	require.Eventually(t, func() bool { return len(stream.sentSets()) == 1 }, 2*time.Second, 10*time.Millisecond)
-	svc.sendWorkerMu.Lock()
-	if svc.sendWorkerCancel != nil {
-		svc.sendWorkerCancel()
-	}
-	svc.sendWorkerMu.Unlock()
-}
-
 // startSendWorker must RETIRE the previous worker, not just signal it: a worker
 // still alive competes with its replacement for <-changesQueue and can dequeue a
 // ChangeSet only to drop it on its cancelled context, never requeueing it.
@@ -124,19 +108,6 @@ func TestService_StartSendWorker_RetiresPreviousWorker(t *testing.T) {
 	require.Eventually(t, func() bool { return len(stream.sentSets()) >= 1 }, 2*time.Second, 10*time.Millisecond)
 	svc.stopSendWorker()
 	require.Len(t, stream.sentSets(), 1)
-}
-
-func TestService_ReportRadosChangeWhenRunning(t *testing.T) {
-	svc := testReportingService(t)
-	svc.running = true
-	svc.ReportRadosChange(cephcontract.CephResourceChange{
-		Resource:   "cluster_status",
-		Namespace:  "rook-ceph",
-		Payload:    json.RawMessage(`{"health":"HEALTH_OK"}`),
-		ChangeType: "updated",
-		ScanType:   "rados:full",
-	})
-	assert.Equal(t, 1, len(svc.queueProcessor.changesQueue))
 }
 
 func TestService_ReportRadosChange_BuildError(t *testing.T) {

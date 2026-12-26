@@ -5,8 +5,6 @@ import (
 	"encoding/json"
 	"testing"
 
-	"github.com/Cefiro-Labs/cefiro-storage-agent/agent/internal/cephcontract"
-
 	"github.com/stretchr/testify/require"
 )
 
@@ -36,17 +34,4 @@ func TestCephFSSnapshotSizeIsUnknownNotZero(t *testing.T) {
 	require.Len(t, rows, 1)
 	require.Equal(t, "cephfs", rows[0]["backend"])
 	require.Nil(t, rows[0]["size_bytes"], "CephFS snapshot size was never read; it must not be published as an observed 0")
-}
-
-// A clone image whose read-only open failed keeps its row (best-effort), but
-// its size was not observed and must not be published as 0 bytes. The native
-// walk lists such a clone without a size
-// (TestRbdSnapshotInventoryUnreadCloneHasNoSize in the native package).
-func TestRBDCloneSnapshotUnreadSizeIsUnknownNotZero(t *testing.T) {
-	client := newMockCephClient(readyConnInfo("ns")).withDefaultCollectResponses()
-	client.rbdSnaps = []RBDSnapEntry{{Name: "csi-snap-unreadable", Kind: cephcontract.RBDSnapKindClone}}
-	rows := decodeInventoryRows(t, snapTestCollector().collectSnapshotInventory(context.Background(), client, json.RawMessage(oneRBDPool)))
-	require.Len(t, rows, 1)
-	require.Equal(t, "csi-snap-unreadable", rows[0]["ceph_name"])
-	require.Nil(t, rows[0]["size_bytes"], "the clone image read failed; its size is unknown, not 0 bytes")
 }

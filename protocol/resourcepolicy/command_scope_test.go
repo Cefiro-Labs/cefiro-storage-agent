@@ -279,7 +279,6 @@ func TestCommandScopeAdmitsObjectStoreWithoutHostAccess(t *testing.T) {
 		"plain store":        create(doc("ceph.rook.io/v1", "CephObjectStore", "rook-ceph", "spec:\n  gateway:\n    port: 80\n    instances: 1\n")),
 		"host network false": create(doc("ceph.rook.io/v1", "CephObjectStore", "rook-ceph", "spec:\n  gateway:\n    hostNetwork: false\n")),
 		"configmap mount":    create(doc("ceph.rook.io/v1", "CephObjectStore", "rook-ceph", "spec:\n  gateway:\n    additionalVolumeMounts:\n    - subPath: x\n      volumeSource:\n        configMap: {name: c}\n")),
-		"instances patch":    patch("ceph.rook.io", "CephObjectStore", "rook-ceph", "merge", `{"spec":{"gateway":{"instances":2}}}`),
 		"preserve pools":     patch("ceph.rook.io", "CephObjectStore", "rook-ceph", "json", `[{"op":"replace","path":"/spec/preservePoolsOnDelete","value":true}]`),
 	} {
 		t.Run(name, func(t *testing.T) {

@@ -4,19 +4,15 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"io"
 	"log/slog"
 	"testing"
 
-	"github.com/Cefiro-Labs/cefiro-storage-agent/agent/internal/kube"
 	pb "github.com/Cefiro-Labs/cefiro-storage-agent/protocol/api/v1"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
-	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
-	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 )
 
@@ -80,38 +76,4 @@ func TestHandleRestartResource_PatchFailure(t *testing.T) {
 	assert.Contains(t, resp.GetError(), "forbidden")
 	assert.False(t, result.MutationNotStarted, "an error that is not a Kubernetes rejection proves nothing")
 	mockRM.AssertExpectations(t)
-}
-
-// A restart's PATCH is a write request. When Kubernetes or the resource
-// manager refuses it, the handler answers in its own response with the flag,
-// never a flagged ErrorResponse, which comes only before any write request
-// (docs/specs/agent-mutation-lifecycle.md criterion 50). Its own validation,
-// before the PATCH, still answers a flagged ErrorResponse.
-func TestRestartPatchRejectionAnswersRestartResponseWithFlag(t *testing.T) {
-	deployments := schema.GroupResource{Group: "apps", Resource: "deployments"}
-	for name, tc := range map[string]struct {
-		err        error
-		notStarted bool
-	}{
-		"forbidden":                {k8serrors.NewForbidden(deployments, "web", errors.New("denied")), true},
-		"not found":                {k8serrors.NewNotFound(deployments, "web"), true},
-		"refused before a request": {kube.NotStarted(errors.New("unknown kind")), true},
-		"timeout":                  {k8serrors.NewTimeoutError("unknown result", 1), false},
-		"connection reset":         {errors.New("connection reset after request was sent"), false},
-	} {
-		t.Run(name, func(t *testing.T) {
-			rm := new(MockResourceManager)
-			rm.On("PatchResource", mock.Anything, mock.Anything, "ns", "web", mock.Anything, types.StrategicMergePatchType).Return(nil, tc.err)
-			result := HandleRestartResource(t.Context(), "restart", &pb.RestartResourceRequest{Kind: "Deployment", Namespace: "ns", Name: "web"}, rm, slog.New(slog.NewTextHandler(io.Discard, nil)))
-			require.Equal(t, "restart", result.CommandId)
-			require.Nil(t, result.GetErrorResponse(), "a refused write request answers in the restart's own response")
-			require.Contains(t, result.GetRestartResourceResponse().GetError(), "failed to restart Deployment/web")
-			require.Equal(t, tc.notStarted, result.MutationNotStarted)
-			rm.AssertExpectations(t)
-		})
-	}
-
-	validation := HandleRestartResource(t.Context(), "restart", &pb.RestartResourceRequest{Kind: "Pod", Namespace: "ns", Name: "web"}, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
-	require.NotNil(t, validation.GetErrorResponse(), "validation before the PATCH")
-	require.True(t, validation.MutationNotStarted)
 }

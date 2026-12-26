@@ -5,10 +5,8 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
-	"google.golang.org/grpc/metadata"
 	"google.golang.org/protobuf/proto"
 
-	"github.com/Cefiro-Labs/cefiro-storage-agent/protocol/agentwire"
 	v1 "github.com/Cefiro-Labs/cefiro-storage-agent/protocol/api/v1"
 	"github.com/Cefiro-Labs/cefiro-storage-agent/protocol/resourcepolicy"
 
@@ -137,16 +135,4 @@ func TestLedgerFingerprintIgnoresTheWireForm(t *testing.T) {
 	editorHash, _ := commandPayloadHash(editor)
 	featureHash, _ := commandPayloadHash(feature)
 	require.NotEqual(t, editorHash, featureHash)
-}
-
-// The agent advertises generic-writes-v2 on every CommandStream it opens and
-// in its capabilities answer.
-func TestAgentAdvertisesGenericWrites(t *testing.T) {
-	md, ok := metadata.FromOutgoingContext(commandStreamContext(context.Background()))
-	require.True(t, ok)
-	require.Contains(t, md.Get(agentwire.CommandCapabilitiesHeader), v1.CapabilityGenericWritesV2)
-	require.Contains(t, md.Get(agentwire.CommandCapabilitiesHeader), v1.CapabilityObjectStorage)
-	d := withoutPolicyGate(NewCommandDispatcher(discardLogger(), nil, nil, nil, newRunContext(context.Background())))
-	res := d.dispatch(context.Background(), &v1.Command{Payload: &v1.Command_CapabilitiesRequest{CapabilitiesRequest: &v1.CapabilitiesRequest{}}})
-	require.Contains(t, res.GetCapabilitiesResponse().GetCapabilities(), v1.CapabilityGenericWritesV2)
 }

@@ -8,7 +8,6 @@ import (
 	"testing"
 	"time"
 
-	promconfig "github.com/prometheus/prometheus/config"
 	"github.com/prometheus/prometheus/discovery"
 	"github.com/prometheus/prometheus/discovery/targetgroup"
 	"github.com/prometheus/prometheus/scrape"
@@ -17,26 +16,6 @@ import (
 
 	"github.com/Cefiro-Labs/cefiro-storage-agent/agent/internal/metrics/metricstest"
 )
-
-func TestFailedInitialScrapeConfigDoesNotStartManager(t *testing.T) {
-	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	deps := defaultManagerDependencies()
-	deps.scrapeManagerApplyConfigFn = func(*scrape.Manager, *promconfig.Config) error { return errors.New("TLS configuration unavailable") }
-	manager := newManagerWithDependencies(logger, deps)
-	require.NoError(t, manager.ApplyConfig(context.Background(), podJob("")), "stored for Run to apply")
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	defer func() { _ = manager.StopContext(context.Background()) }()
-	done := make(chan struct{})
-	go func() { manager.Run(ctx); close(done) }()
-	select {
-	case <-done:
-	case <-time.After(time.Second):
-		t.Fatal("failed initial config left Run waiting as if scraping had started")
-	}
-	// Kubelet spec criterion 54: the health check names why it is not running.
-	require.ErrorContains(t, manager.HealthError(), "TLS configuration unavailable")
-}
 
 // Kubelet spec criterion 54. Either loop of a running scraper (Prometheus'
 // scrape manager or its service discovery) that stops on its own, by

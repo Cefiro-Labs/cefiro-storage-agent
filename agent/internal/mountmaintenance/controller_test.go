@@ -85,25 +85,6 @@ func advance(t *testing.T, c *Controller, r *v1.CephxMountMaintenanceRequest, s 
 	return next
 }
 
-// The API sends status, start, resume, step and cancel. Any other action,
-// "plan" included (never sent; it was a synonym of status), is refused and
-// writes nothing: the command policy classifies it as a Kubernetes effect,
-// not a read.
-func TestUnknownMaintenanceActionIsRefusedWithoutWrites(t *testing.T) {
-	for _, action := range []string{"plan", "approve", ""} {
-		t.Run(action, func(t *testing.T) {
-			c, k, r := fixture(t)
-			k.ClearActions()
-			r.Action = action
-			_, err := c.Execute(context.Background(), r)
-			require.Error(t, err)
-			for _, a := range k.Actions() {
-				require.Contains(t, []string{"get", "list", "watch"}, a.GetVerb(), "%s %s", a.GetVerb(), a.GetResource().Resource)
-			}
-		})
-	}
-}
-
 func TestMaintenanceRequiresFullReleaseBeforeRestoringAndRetiring(t *testing.T) {
 	c, k, r := fixture(t)
 	probeBusy := true

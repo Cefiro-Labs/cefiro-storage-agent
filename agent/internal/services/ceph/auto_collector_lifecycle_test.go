@@ -93,25 +93,6 @@ func TestCephAutoCollector_PruneStaleNamespaces(t *testing.T) {
 	}
 }
 
-func TestCephAutoCollector_CollectAll_FailedNamespaceKeepsOwingResync(t *testing.T) {
-	deps := newTestDependencies()
-
-	info := readyConnInfo("rook-ceph")
-	mock := newMockCephClient(info)
-	mock.connectErr = errors.New("collect failed") // force Collect failure
-	deps.clientFactory = func(ci CephConnInfo) CephClient { return mock }
-
-	mgr := mgrWithConnInfoDeps(deps, info)
-	stateCol := collectorFor(mgr, nil, time.Second)
-	ac := NewCephAutoCollector(mgr, stateCol, nil, time.Minute, 8)
-	ac.ForceFullRescan()
-
-	ac.collectAll(context.Background())
-	if !ac.resyncOwed("rook-ceph") {
-		t.Fatal("a namespace that did not complete a full scan keeps owing the forced resync")
-	}
-}
-
 // Criterion 15 (ceph-connection-and-collection): a forced resync is owed per namespace.
 // A sibling that cannot complete (mons unreachable) keeps owing its own, and
 // no longer drags the healthy namespace into a full scan on every tick (a

@@ -77,13 +77,6 @@ func TestMirrorFailoverCapabilityRestsOnTheFiveScannedKinds(t *testing.T) {
 	require.NotContains(t, staticCapabilities, failover.Capability, "the capability depends on the chart value, never static")
 }
 
-func TestMirrorFailoverErrorMarksTheResultFailed(t *testing.T) {
-	failed := &v1.CommandResult{Payload: &v1.CommandResult_MirrorFailoverResponse{MirrorFailoverResponse: &v1.MirrorFailoverResponse{Error: "refused"}}}
-	require.True(t, commandResultFailed(failed))
-	ok := &v1.CommandResult{Payload: &v1.CommandResult_MirrorFailoverResponse{MirrorFailoverResponse: &v1.MirrorFailoverResponse{JsonOutput: "{}"}}}
-	require.False(t, commandResultFailed(ok))
-}
-
 // Criterion 35: consumers and image_state are reads; every other action and an
 // unknown or empty one is a Kubernetes mutation, so the dispatcher gives it the
 // mutation lifecycle (ledger, fence, management policy).

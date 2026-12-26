@@ -61,7 +61,6 @@ type mockReportChangesStream struct {
 
 	sendErr   error
 	failsLeft int // -1 = always fail when sendErr is set; N>0 = fail N times then succeed
-	sendBlock chan struct{}
 	recvCh    chan *v1.ChangeResponse
 	recvErr   error
 
@@ -70,9 +69,6 @@ type mockReportChangesStream struct {
 }
 
 func (m *mockReportChangesStream) Send(cs *v1.ChangeSet) error {
-	if m.sendBlock != nil {
-		<-m.sendBlock
-	}
 	if m.sendErr != nil {
 		if m.failsLeft < 0 {
 			return m.sendErr

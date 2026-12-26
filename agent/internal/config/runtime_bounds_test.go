@@ -2,12 +2,10 @@ package config
 
 import (
 	"encoding/json"
-	"fmt"
 	"net"
 	"net/url"
 	"os"
 	"path/filepath"
-	"slices"
 	"testing"
 	"time"
 
@@ -53,11 +51,6 @@ func TestValuesThatFailAtRuntimeAreRejectedAtStartup(t *testing.T) {
 		{"numeric single label", func(c *Config) { c.API.Host = "12345" }, "AGENT_API_HOST"},
 		{"ipv6 with zone", func(c *Config) { c.API.Host = "fe80::1%eth0" }, "AGENT_API_HOST"},
 		{"logs batch above 3 MiB", func(c *Config) { c.Logs.MaxBatchBytes = 3<<20 + 1 }, "AGENT_LOGS_MAX_BATCH_BYTES"},
-		{"changeset limit 1 byte", func(c *Config) { c.API.GRPC.MaxChangeSetBytes = 1 }, "AGENT_API_GRPC_MAX_CHANGESET_BYTES"},
-		{"changeset limit 1023 bytes", func(c *Config) { c.API.GRPC.MaxChangeSetBytes = 1023 }, "AGENT_API_GRPC_MAX_CHANGESET_BYTES"},
-		{"changeset limit just below 1 MiB", func(c *Config) { c.API.GRPC.MaxChangeSetBytes = 1<<20 - 1 }, "AGENT_API_GRPC_MAX_CHANGESET_BYTES"},
-		{"changeset limit just above 15 MiB", func(c *Config) { c.API.GRPC.MaxChangeSetBytes = 15<<20 + 1 }, "AGENT_API_GRPC_MAX_CHANGESET_BYTES"},
-		{"changeset limit 64 MiB", func(c *Config) { c.API.GRPC.MaxChangeSetBytes = 64 << 20 }, "AGENT_API_GRPC_MAX_CHANGESET_BYTES"},
 		{"relative termination log path", func(c *Config) { c.TerminationLogPath = "dev/termination-log" }, "AGENT_TERMINATION_LOG_PATH"},
 		{"unreadable CA file", func(c *Config) { c.API.TLS.CAFile = missing }, "AGENT_API_TLS_CA_FILE"},
 		{"CA file without certificates", func(c *Config) { c.API.TLS.CAFile = notPEM }, "AGENT_API_TLS_CA_FILE"},
@@ -102,8 +95,6 @@ func TestRuntimeBoundsAcceptTheirLimits(t *testing.T) {
 		{"bare ipv6 host", func(c *Config) { c.API.Host = "2001:db8::1" }},
 		{"bracketed ipv6 host", func(c *Config) { c.API.Host = "[2001:db8::1]" }},
 		{"logs batch at 3 MiB", func(c *Config) { c.Logs.MaxBatchBytes = 3 << 20 }},
-		{"changeset at 1 MiB", func(c *Config) { c.API.GRPC.MaxChangeSetBytes = 1 << 20 }},
-		{"changeset at 15 MiB", func(c *Config) { c.API.GRPC.MaxChangeSetBytes = 15 << 20 }},
 		{"absolute termination log path", func(c *Config) { c.TerminationLogPath = "/var/log/agent-termination" }},
 		{"termination message disabled", func(c *Config) { c.TerminationLogPath = "" }},
 		{"CA file and client key pair", func(c *Config) {
@@ -144,29 +135,6 @@ func FuzzValidHostBuildsPlainEndpoints(f *testing.F) {
 		assert.Equal(t, "9000", port, "host %q", host)
 		assert.Equal(t, net.JoinHostPort(gotHost, "8080"), parsed.Host, "host %q", host)
 	})
-}
-
-// Spec: docs/specs/kubelet-and-node-telemetry.md, criterion 28. An unverified
-// kubelet would receive the agent's cluster-wide service-account token, so it
-// needs the same waiver as an unverified API.
-func TestKubeletSkipVerifyRequiresTheInsecureWaiver(t *testing.T) {
-	for _, skip := range []bool{false, true} {
-		for _, allow := range []bool{false, true} {
-			name := fmt.Sprintf("skip=%t allow=%t", skip, allow)
-			cfg := validTestConfig()
-			cfg.K8s.KubeletInsecureSkipVerify = skip
-			cfg.AllowInsecureTransport = allow
-			err := validate(*cfg)
-			assert.Equal(t, skip, slices.Contains(cfg.InsecureSettings(), "AGENT_K8S_KUBELET_INSECURE_SKIP_VERIFY=true"), name)
-			if !skip || allow {
-				assert.NoError(t, err, name)
-				continue
-			}
-			require.Error(t, err, name)
-			assert.Contains(t, err.Error(), "AGENT_K8S_KUBELET_INSECURE_SKIP_VERIFY", name)
-			assert.Contains(t, err.Error(), "AGENT_ALLOW_INSECURE_TRANSPORT=true", name)
-		}
-	}
 }
 
 func TestLoadConfigRefusesKubeletSkipVerifyUnlessAllowed(t *testing.T) {

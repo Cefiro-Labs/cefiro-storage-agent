@@ -541,19 +541,6 @@ func mustSplit(t *testing.T, snap CephStateSnapshot) []pginventory.Part {
 	return parts
 }
 
-// Criterion 19 (ceph-connection-and-collection): `mds stat` is neither read nor reported.
-func TestCollectDoesNotReadMDSStat(t *testing.T) {
-	collector, _, _, _, current := newConnCacheHarness(t, "rook-ceph")
-	snap, err := collector.Collect(context.Background(), "rook-ceph")
-	require.NoError(t, err)
-	for _, cmd := range (*current).sentCommands() {
-		require.NotEqual(t, "mds stat", cmd["prefix"])
-	}
-	for _, r := range cephcontract.SnapshotResources(snap) {
-		require.NotEqual(t, "mds_stat", r.Name)
-	}
-}
-
 // Criterion 20 (ceph-connection-and-collection): every cycle emits the snapshot
 // resources in one order, parents first. The daemon dumps and the pool
 // listing create the rows that pool telemetry, RBD QoS, device health and

@@ -220,9 +220,9 @@ func TestAllowsCommandUsesTheNormalizedMap(t *testing.T) {
 	require.False(t, AllowsCommand(cmd), "a ten-key map judges object kinds under other_resources")
 }
 
-// TestMirrorKindsAndThePairingFollowTheirPoolsAndFilesystems holds the type half of criterion 35 of
-// docs/specs/mirroring.md: CephRBDMirror and the rbdmirror wizard are block_pools, CephFilesystemMirror is
-// filesystems, and a pairing's command touches block_pools only.
+// TestMirrorKindsAndThePairingFollowTheirPoolsAndFilesystems holds the kind half of criterion 35 of
+// docs/specs/mirroring.md: CephRBDMirror and the rbdmirror wizard are block_pools and CephFilesystemMirror is
+// filesystems. TestMirrorPeeringIsJudgedAsBlockPools holds the pairing half.
 func TestMirrorKindsAndThePairingFollowTheirPoolsAndFilesystems(t *testing.T) {
 	for _, kind := range []string{"CephRBDMirror", "cephrbdmirror", "rbdmirror", "rbd-mirror"} {
 		require.Equal(t, "block_pools", ResourceType(kind), kind)
@@ -230,9 +230,6 @@ func TestMirrorKindsAndThePairingFollowTheirPoolsAndFilesystems(t *testing.T) {
 	for _, kind := range []string{"CephFilesystemMirror", "cephfilesystemmirror"} {
 		require.Equal(t, "filesystems", ResourceType(kind), kind)
 	}
-	types, err := CommandResourceTypes(&v1.Command{Payload: &v1.Command_MirrorPeeringRequest{MirrorPeeringRequest: &v1.MirrorPeeringRequest{Action: "import"}}})
-	require.NoError(t, err)
-	require.Equal(t, []string{"block_pools"}, types)
 }
 
 // docs/specs/mirroring.md, criterion 41 and D10: a pairing's import and remove

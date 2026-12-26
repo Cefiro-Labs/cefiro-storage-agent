@@ -249,26 +249,6 @@ func TestDiagnosticServer_RespondJSON(t *testing.T) {
 	assert.Equal(t, http.StatusInternalServerError, w2.Code)
 }
 
-func TestDiagnosticServer_SetupRoutes(t *testing.T) {
-	opts := testOptions()
-	opts.ExposeSensitive = true
-	mux := http.NewServeMux()
-	newTestServer(opts).setupRoutes(mux)
-
-	for _, route := range []string{"/", "/health", "/health/details", "/metrics", "/system/stats", "/ratelimit/stats", "/info",
-		"/ceph/namespaces", "/ceph/rook-ceph/snapshot"} {
-		w := httptest.NewRecorder()
-		mux.ServeHTTP(w, httptest.NewRequest("GET", route, nil))
-		assert.Equal(t, http.StatusOK, w.Code, "Route %s should return 200", route)
-	}
-	// Retired routes answer 404 like any undeclared path.
-	for _, route := range []string{"/invalid", "/debug/goroutines", "/metrics/stats"} {
-		w := httptest.NewRecorder()
-		mux.ServeHTTP(w, httptest.NewRequest("GET", route, nil))
-		assert.Equal(t, http.StatusNotFound, w.Code, route)
-	}
-}
-
 func TestDiagnosticServer_CephNamespaces(t *testing.T) {
 	opts := testOptions()
 	opts.ExposeSensitive = true

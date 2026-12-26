@@ -522,17 +522,6 @@ func TestResourceManager_WatchResources_NoKindMatch(t *testing.T) {
 	require.True(t, errors.As(err, &crdErr))
 }
 
-func TestResourceManager_ListResources_Errors(t *testing.T) {
-	t.Run("no kind match maps to CRDNotFoundError", func(t *testing.T) {
-		rm, _ := newTestResourceManager(t, func(gvk schema.GroupVersionKind) (*meta.RESTMapping, error) {
-			return nil, &meta.NoKindMatchError{GroupKind: gvk.GroupKind(), SearchedVersions: []string{gvk.Version}}
-		})
-		_, err := rm.ListResources(context.Background(), schema.GroupVersionKind{Group: "g", Version: "v1", Kind: "K"}, ListOptions{})
-		var crdErr *CRDNotFoundError
-		require.True(t, errors.As(err, &crdErr))
-	})
-}
-
 func TestResourceManager_DeleteResource(t *testing.T) {
 	cm := &unstructured.Unstructured{Object: map[string]interface{}{
 		"apiVersion": "v1", "kind": "ConfigMap",

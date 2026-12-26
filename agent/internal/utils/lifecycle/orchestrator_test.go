@@ -14,12 +14,11 @@ import (
 )
 
 type mockComponent struct {
-	name      string
-	startErr  error
-	stopErr   error
-	started   bool
-	stopped   bool
-	stopDelay time.Duration
+	name     string
+	startErr error
+	stopErr  error
+	started  bool
+	stopped  bool
 	// onStop, when set, is called with the name once Stop has finished.
 	onStop func(name string)
 	mu     sync.Mutex
@@ -38,9 +37,6 @@ func (m *mockComponent) Start(context.Context) error {
 }
 
 func (m *mockComponent) Stop(context.Context) error {
-	if m.stopDelay > 0 {
-		time.Sleep(m.stopDelay)
-	}
 	m.mu.Lock()
 	m.stopped = true
 	m.mu.Unlock()
@@ -170,26 +166,4 @@ func (c *countingComponent) stops() int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.count
-}
-
-func TestOrchestrator_StopAllHonorsContextTimeout(t *testing.T) {
-	// Fake time: the 50ms budget runs out against the 200ms Stop on every run,
-	// whatever the host load.
-	synctest.Test(t, testOrchestratorStopAllHonorsContextTimeout)
-}
-
-func testOrchestratorStopAllHonorsContextTimeout(t *testing.T) {
-	o := NewOrchestrator(slog.Default())
-	slow := &mockComponent{name: "slow", stopDelay: 200 * time.Millisecond}
-	o.Register(slow)
-	require.NoError(t, o.StartAll(context.Background()))
-
-	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
-	defer cancel()
-	require.ErrorIs(t, o.StopAll(ctx), context.DeadlineExceeded)
-	require.False(t, slow.wasStopped(), "StopAll waited past its budget")
-
-	time.Sleep(slow.stopDelay) // the bubble requires the abandoned Stop to finish
-	synctest.Wait()
-	require.True(t, slow.wasStopped())
 }

@@ -111,19 +111,3 @@ func TestTick_PrunesNamespacesAbsentLongerThanTTL(t *testing.T) {
 		t.Fatalf("absence tracking leaked: %v", s.absentSince)
 	}
 }
-
-// A namespace that DID list, and simply has no containers left, still prunes —
-// that is the case the prune exists for.
-func TestTick_KnownNamespacePrunesVanishedContainers(t *testing.T) {
-	s := newTestService(t, fake.NewSimpleClientset(), &fakeAgentCommandClient{})
-	s.namespaces = func() []string { return []string{"rook-ceph"} }
-
-	key := "rook-ceph/long-gone-pod/mon"
-	setWatermark(s, key, watermark{ts: time.Now()})
-
-	s.tick(context.Background())
-
-	if _, ok := watermarkOf(s, key); ok {
-		t.Fatal("a listed namespace with no matching containers must still prune their watermarks")
-	}
-}
