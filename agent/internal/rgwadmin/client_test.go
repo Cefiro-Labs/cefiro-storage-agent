@@ -276,13 +276,16 @@ func TestRGWTransportIgnoresProxiesAndRedirects(t *testing.T) {
 
 // TestRGWTimeoutsLeaveMutationsUncertain: criterion 16.
 func TestRGWTimeoutsLeaveMutationsUncertain(t *testing.T) {
-	short := &timeouts{dial: 200 * time.Millisecond, handshake: 200 * time.Millisecond, header: 150 * time.Millisecond, call: 400 * time.Millisecond, list: time.Second}
+	// Only the wait for the gateway's answer is short, and the gateway holds it for far longer. Opening the
+	// connection keeps the production bounds: on a busy machine the handshake outlasts a short one, and a call
+	// that was never written is unreachable, not a timeout.
+	short := &timeouts{dial: 5 * time.Second, handshake: 5 * time.Second, header: 300 * time.Millisecond, call: 15 * time.Second, list: 30 * time.Second}
 	hangOn := func(match func(*http.Request) bool) envOption {
 		return func(e *env, c *Config) {
 			c.Timeouts = short
 			e.rgw.onRequest = func(r *http.Request) {
 				if match(r) {
-					pause(r, time.Second)
+					pause(r, time.Minute) // ends when the client gives up
 				}
 			}
 		}
