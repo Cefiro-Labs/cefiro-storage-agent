@@ -1,10 +1,25 @@
 <h1 align="center">
-  <img src="assets/icon.svg" alt="Cefiro Storage Agent icon" width="128" height="128">
+  <img src="assets/icon.svg" alt="Cefiro Storage Agent icon" width="96" height="96">
   <br>Cefiro Storage Agent
 </h1>
+
 <p align="center">
   The open-source agent that monitors and operates Rook/Ceph from inside your Kubernetes cluster.
-  <br />
+</p>
+
+<p align="center">
+  <a href="https://github.com/Cefiro-Labs/cefiro-storage-agent/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/Cefiro-Labs/cefiro-storage-agent/ci.yml?branch=main&style=flat&logo=githubactions&logoColor=white&label=CI" alt="CI"></a>
+  <a href="https://github.com/Cefiro-Labs/cefiro-storage-agent/releases/latest"><img src="https://img.shields.io/github/v/release/Cefiro-Labs/cefiro-storage-agent?style=flat&logo=github&color=2563EB" alt="Latest release"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/Cefiro-Labs/cefiro-storage-agent?style=flat&color=0F766E" alt="License"></a>
+  <img src="https://img.shields.io/badge/Go-1.26%2B-00ADD8?style=flat&logo=go&logoColor=white" alt="Go 1.26+">
+  <img src="https://img.shields.io/badge/Kubernetes-1.25%2B-326CE5?style=flat&logo=kubernetes&logoColor=white" alt="Kubernetes 1.25+">
+  <a href="https://github.com/Cefiro-Labs/cefiro-storage-agent/pkgs/container/charts%2Fcefiro-storage-agent"><img src="https://img.shields.io/badge/Helm-OCI-0F1689?style=flat&logo=helm&logoColor=white" alt="Helm OCI chart"></a>
+  <a href="https://www.bestpractices.dev/projects/18289"><img src="https://www.bestpractices.dev/projects/18289/badge" alt="OpenSSF Best Practices"></a>
+</p>
+
+<p align="center">
+  <a href="https://storage.cefiro.io/agent">Website</a>
+  ·
   <a href="#about">About</a>
   ·
   <a href="#installing-with-helm">Installing</a>
@@ -14,9 +29,6 @@
   <a href="#security">Security</a>
   ·
   <a href="#building">Building</a>
-</p>
-<p align="center">
-  <a href="https://www.bestpractices.dev/projects/18289"><img src="https://www.bestpractices.dev/projects/18289/badge" alt="OpenSSF Best Practices"></a>
 </p>
 
 <p align="center">
