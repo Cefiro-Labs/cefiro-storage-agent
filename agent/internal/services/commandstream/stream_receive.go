@@ -433,8 +433,21 @@ func (sm *StreamManager) notifyCommandStreamAccepted(ctx context.Context) {
 	if sm.streamAccepted != nil {
 		sm.streamAccepted()
 	}
+	sm.notifyRestored()
 	if sm.metrics != nil {
 		sm.metrics.RecordConnectionAttempt(ctx, "command_stream", "grpc", "success")
+	}
+}
+
+// notifyRestored runs restored when this acceptance ends a loss, once per down
+// period, so a stream that keeps dropping calls it once. The first stream and a
+// planned renewal that reopens in time begin no period.
+func (sm *StreamManager) notifyRestored() {
+	if sm.restored == nil || sm.reconnector == nil {
+		return
+	}
+	if down := sm.reconnector.DownPeriod(); !down.IsZero() && sm.restoredFor.Swap(down.UnixNano()) != down.UnixNano() {
+		sm.restored()
 	}
 }
 

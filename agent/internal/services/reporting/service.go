@@ -89,6 +89,10 @@ type Service struct {
 	// lastDropResync is when a dropped RADOS change last requested a resync
 	// (Unix nanoseconds), for radosResyncMinInterval.
 	lastDropResync atomic.Int64
+	// radosNudge asks the collector to collect now; lastRadosNudge is when
+	// it last did (Unix nanoseconds).
+	radosNudge     func()
+	lastRadosNudge atomic.Int64
 
 	// SendWorker lifecycle. Unlike HandleResponses (bound to a specific stream and
 	// therefore self-exiting when that stream closes), SendWorker is bound to the
@@ -130,6 +134,9 @@ type ServiceDependencies struct {
 	// RadosResync asks the agent's Ceph auto-collector for a full re-emit:
 	// the service owns no Ceph stack (see the radosResync field).
 	RadosResync func()
+	// RadosNudge asks the auto-collector to collect every namespace now,
+	// after a stream reopens that was lost.
+	RadosNudge func()
 	// PGConfirm is told, with every negotiation, whether the API advertised
 	// pginventory.ConfirmCapability: the collector sends no PG inventory
 	// confirmation to an API that did not, and stops again when a reconnect
@@ -203,6 +210,7 @@ func NewService(
 
 		running:     false,
 		radosResync: dependencies.RadosResync,
+		radosNudge:  dependencies.RadosNudge,
 		pgConfirm:   dependencies.PGConfirm,
 		catchUp:     newPolicyCatchUp(),
 		fatal:       dependencies.Fatal,
@@ -221,10 +229,14 @@ func NewService(
 		Name:   "report_changes_reconnection",
 		// A round is 11 attempts, waits from 1s doubling to at most 5 minutes,
 		// each spread by full jitter (docs/specs/agent-connection.md, Backoff).
+		// An unreachable API is retried within retry.OutageCap. The cooldown
+		// keeps its doubling: it is the only brake while the API accepts
+		// streams and cannot persist their reports.
 		Policy: retry.Policy{
-			Backoff:  retry.Backoff{Initial: time.Second, Max: 5 * time.Minute, Multiplier: 2},
-			Attempts: 11,
-			Metrics:  metricsCollector,
+			Backoff:   retry.Backoff{Initial: time.Second, Max: 5 * time.Minute, Multiplier: 2},
+			Attempts:  11,
+			OutageMax: retry.OutageCap,
+			Metrics:   metricsCollector,
 		},
 		Cooldown: time.Minute,
 		// Even accepted streams can fail immediately after negotiation. Repeated
@@ -613,6 +625,24 @@ func (s *Service) requestResyncAfterDrop() {
 	}
 }
 
+// nudgeRados has the resync a reopen owes collected now rather than at the
+// next tick, at most once per radosResyncMinInterval: a stream that keeps
+// reopening must not collect from the monitors every time.
+func (s *Service) nudgeRados() {
+	if s.radosNudge == nil {
+		return
+	}
+	now := s.queueProcessor.now().UnixNano()
+	last := s.lastRadosNudge.Load()
+	if (last == 0 || now-last >= int64(radosResyncMinInterval)) && s.lastRadosNudge.CompareAndSwap(last, now) {
+		s.radosNudge()
+	}
+}
+
+// WakeReconnect ends the report stream's wait after a failed opening: the API
+// just accepted the command stream again (agent-connection criterion 100).
+func (s *Service) WakeReconnect() { s.reconnector.Wake() }
+
 // handleStreamError is called when a fatal stream error occurs (EOF, network error, etc.)
 // It hands recovery to the guarded reconnector, which retries until the service
 // is stopped — NEVER gives up. If recovery stopped without success, nothing else
@@ -697,6 +727,9 @@ func (s *Service) reconnectContext(attemptCtx context.Context) error {
 	}
 	if s.radosResync != nil {
 		s.radosResync()
+	}
+	if s.IsRunning() && !s.reconnector.Renewing() {
+		s.nudgeRados()
 	}
 
 	s.logger.Info("New stream created, response handler and send worker restarted")

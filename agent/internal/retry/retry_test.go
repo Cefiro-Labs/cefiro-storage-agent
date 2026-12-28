@@ -11,6 +11,8 @@ import (
 	"github.com/Cefiro-Labs/cefiro-storage-agent/agent/internal/metrics/metricstest"
 
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // retryWaits reads how many waits cefiro_storage_agent_retry_delay_seconds observed,
@@ -221,5 +223,62 @@ func TestSleepStopsOnCancel(t *testing.T) {
 		start := time.Now()
 		require.False(t, Sleep(ctx, time.Hour))
 		require.Equal(t, time.Second, time.Since(start))
+	})
+}
+
+// Spec: agent-connection.md, criterion 99. OutageMax caps the wait after a
+// failure to reach the peer only, and a later refusal gets the grown step.
+func TestOutageMaxCapsOnlyTheWaitsAfterAFailureToReachThePeer(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		unreachable := status.Error(codes.Unavailable, "refused")
+		refused := status.Error(codes.PermissionDenied, "not registered")
+		var waits []time.Duration
+		p := Policy{Backoff: Backoff{Initial: 8 * time.Second, Max: time.Minute, Multiplier: 2}, Attempts: 5,
+			OutageMax: 15 * time.Second, Jitter: func(d time.Duration) time.Duration { return d },
+			OnRetry: func(_ int, _ error, wait time.Duration) { waits = append(waits, wait) }}
+		attempt := 0
+		err := Do(t.Context(), p, func(context.Context) error {
+			attempt++
+			if attempt == 4 {
+				return refused
+			}
+			return unreachable
+		})
+		require.Error(t, err)
+		require.Equal(t, []time.Duration{8 * time.Second, 15 * time.Second, 15 * time.Second, time.Minute}, waits)
+	})
+}
+
+// Spec: agent-connection.md, criteria 74 and 100. A wake ends the jittered
+// wait, also when it happens during the attempt, never before Retry-After.
+func TestWakeShortensTheWaitButNotRetryAfter(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		for _, tc := range []struct {
+			name       string
+			retryAfter time.Duration
+			min, max   time.Duration
+		}{
+			{"no hint", 0, 0, time.Second},
+			{"hint", 20 * time.Second, 20 * time.Second, 20 * time.Second},
+		} {
+			woken := make(chan struct{})
+			p := Policy{Backoff: Backoff{Initial: time.Hour}, Attempts: 2,
+				Jitter: func(d time.Duration) time.Duration { return d },
+				Wake:   func() <-chan struct{} { return woken }}
+			calls := 0
+			start := time.Now()
+			require.NoError(t, Do(t.Context(), p, func(context.Context) error {
+				if calls++; calls > 1 {
+					return nil
+				}
+				close(woken) // the peer is back while this attempt runs
+				if tc.retryAfter == 0 {
+					return errors.New("down")
+				}
+				return &agenterrors.HTTPStatusError{StatusCode: 503, RetryAt: time.Now().Add(tc.retryAfter)}
+			}), tc.name)
+			require.GreaterOrEqual(t, time.Since(start), tc.min, tc.name)
+			require.LessOrEqual(t, time.Since(start), tc.max, tc.name)
+		}
 	})
 }

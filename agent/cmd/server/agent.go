@@ -636,6 +636,7 @@ func (b *agentBuild) assemble() *Agent {
 			// stack; the service only asks it for a full re-emit when queued
 			// events may have been dropped around a disconnect.
 			RadosResync: b.autoCollector.ForceFullRescan,
+			RadosNudge:  b.autoCollector.CollectNow,
 			PGConfirm:   b.autoCollector.AcceptPGConfirmations,
 			Fatal:       agent.onReportingFatal,
 		},

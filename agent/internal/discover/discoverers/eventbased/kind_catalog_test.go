@@ -61,6 +61,15 @@ func universeObject(kind, namespace, name string, labels map[string]interface{})
 	return unstructured.Unstructured{Object: obj}
 }
 
+// everyKindListed is the listings of a scan that failed none.
+func everyKindListed() map[string]bool {
+	listed := map[string]bool{}
+	for _, gvk := range scannedKinds {
+		listed[gvk.Kind] = true
+	}
+	return listed
+}
+
 // universeClass names the class of every universe class and of the claims and
 // snapshots that use it.
 const universeClass = "universe"
@@ -69,12 +78,10 @@ const universeClass = "universe"
 // scan would have, so a watch event of a claim or snapshot is decided.
 func publishUniverseClasses(d *EventBasedCephDiscoverer) {
 	classes := map[string]bool{}
-	listed := map[string]bool{}
 	for _, k := range []string{"StorageClass", "VolumeSnapshotClass", "VolumeGroupSnapshotClass"} {
 		classes[k+"/"+universeClass] = true
-		listed[k] = true
 	}
-	d.publishStorageScope(nil, classes, listed, nil)
+	d.publishStorageScope(nil, classes, everyKindListed(), nil)
 	seen := newFailoverScope()
 	seen.classes[volumeReplicationClassKind+"/"+universeClass] = true
 	seen.classes[networkFenceClassKind+"/"+universeClass] = true

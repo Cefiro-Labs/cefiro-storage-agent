@@ -73,7 +73,7 @@ type scanScope struct {
 	// only the operator's pods. Published with rookNamespaces.
 	operatorOnly map[string][]labels.Selector
 	// storageObjects is namespace -> "<kind>/<name>" for the CEPH-BACKED
-	// PVCs / snapshots the scans saw (and the claims the watch recorded since,
+	// PVCs / snapshots the scans saw (and those the watch recorded since,
 	// claim_allowlist.go), plus their cluster-scoped contents under
 	// "default". It is an allowlist, not just a scope: only these objects'
 	// events may leave a tenant namespace. Only the event scan and the
@@ -246,11 +246,23 @@ func (d *EventBasedCephDiscoverer) publishStorageScope(objects map[string]map[st
 	cur := d.currentScope()
 	nextClasses := nextStorageClasses(cur.storageClasses, classes, listed)
 	objects = keepCutStorageObjects(objects, cur.storageObjects, cut)
-	d.claims.replay(objects, nextClasses)
+	undecided := d.claims.replay(objects, nextClasses)
+	retry := d.claims.failedAnew(listed, cut)
 	d.updateScope(func(s *scanScope) {
 		s.storageObjects = objects
 		s.storageClasses = nextClasses
 	})
+	if undecided || retry {
+		d.TriggerFullScan()
+		return
+	}
+	for key, ceph := range nextClasses {
+		if was, seen := cur.storageClasses[key]; ceph && seen && !was {
+			// Events of this class were ignored while the scan ran.
+			d.TriggerFullScan()
+			break
+		}
+	}
 }
 
 // keepCutStorageObjects adds to one scan's allowlist (objects, which it owns)

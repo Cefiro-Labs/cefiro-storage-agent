@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	agenterrors "github.com/Cefiro-Labs/cefiro-storage-agent/agent/internal/errors"
@@ -46,6 +47,10 @@ type StreamManager struct {
 	// streamAccepted, installed before Start, runs once per accepted stream
 	// generation (it cancels a pending shutdown restart, shutdownRestart).
 	streamAccepted func()
+	// restored, installed before Start, runs when a stream that was lost is
+	// accepted again, once per down period (restoredFor is that period).
+	restored    func()
+	restoredFor atomic.Int64
 	// streamWork, installed before Start, starts the service's work once its
 	// first stream is up (Service.startStreamWork); OnUp runs it, for a first
 	// open the reconnector retried. Nil for a manager built outside a Service.
@@ -151,13 +156,16 @@ func NewStreamManager(
 		Logger: sm.logger,
 		Name:   "stream_reconnection",
 		// Faster recovery than the report stream: a round is 16 attempts, waits
-		// from 500ms ×1.8 to at most 2 minutes, each spread by full jitter.
+		// from 500ms ×1.8 to at most 2 minutes, each spread by full jitter. An
+		// unreachable API is retried within retry.OutageCap.
 		Policy: retry.Policy{
-			Backoff:  retry.Backoff{Initial: 500 * time.Millisecond, Max: 2 * time.Minute, Multiplier: 1.8},
-			Attempts: 16,
-			Metrics:  metrics,
+			Backoff:   retry.Backoff{Initial: 500 * time.Millisecond, Max: 2 * time.Minute, Multiplier: 1.8},
+			Attempts:  16,
+			OutageMax: retry.OutageCap,
+			Metrics:   metrics,
 		},
-		Cooldown: 10 * time.Second,
+		Cooldown:      10 * time.Second,
+		OutageCeiling: retry.OutageCap,
 		// CreateStream returns nil even when the server rejects the stream inside
 		// its handler — that verdict lands on receiveGeneration's first Recv. Without
 		// this, the reject/reopen cycle carries no delay at all.

@@ -291,6 +291,8 @@ func (a *Agent) wireCommandStreamCallbacks() {
 		// command stream asks for on its own goes the same way, under its own exit
 		// reason.
 		Restart: a.onHandlerFenceLeaked,
+		// The API is back: the report stream does not wait out its backoff.
+		Restored: reportingService.WakeReconnect,
 	})
 	if err != nil {
 		a.logger.Error("Command stream hooks not installed", "error", err)

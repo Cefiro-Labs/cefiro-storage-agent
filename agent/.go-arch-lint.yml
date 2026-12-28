@@ -73,7 +73,7 @@ components:
 # Components omitted from deps are leaves: no imports of other project components.
 deps:
   auth:
-    mayDependOn: ["auth", "background", "config", "logging", "metrics", "retry"]
+    mayDependOn: ["auth", "background", "config", "errors", "logging", "metrics", "retry"] # errors.Unreachable paces a failed renewal
   capacity:
     mayDependOn: ["kube"]
   checker:
@@ -127,7 +127,7 @@ deps:
   retry:
     mayDependOn: ["errors", "metrics", "retry"]
   saas:
-    mayDependOn: ["grpcutil", "instance", "saas"] # instance: the headers every RPC carries
+    mayDependOn: ["grpcutil", "instance", "retry", "saas"] # instance: the headers every RPC carries; retry.OutageCap bounds the redial
   scraper:
     mayDependOn: ["background", "kubelet", "logging", "metricbatch", "metrics", "scraper"]
   service-ceph:
@@ -141,6 +141,6 @@ deps:
   service-reporting:
     mayDependOn: ["background", "chanutil", "config", "discovery-core", "discovery-watchers", "errors", "kube", "logging", "metrics", "retry", "ceph-contract", "service-reporting", "service-streamutil"]
   service-streamutil:
-    mayDependOn: ["metrics", "retry", "service-streamutil"]
+    mayDependOn: ["errors", "metrics", "retry", "service-streamutil"] # errors.Unreachable bounds the cooldown
   workloadperf:
     mayDependOn: ["background", "ceph-contract", "metricbatch"]

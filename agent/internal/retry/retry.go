@@ -10,6 +10,13 @@ import (
 	"github.com/Cefiro-Labs/cefiro-storage-agent/agent/internal/metrics"
 )
 
+// OutageCap is the longest a stream or the gRPC channel waits between attempts
+// after a failure to reach the API (agent-connection criterion 99).
+const OutageCap = 30 * time.Second
+
+// wakeSpread bounds the random delay after a wake.
+const wakeSpread = time.Second
+
 // Policy is one bounded or unbounded retry loop run by Do. Backoff gives the
 // step before each retry (Initial, then ×Multiplier, capped at Max); Jitter
 // spreads the step; a server hint can only lengthen the wait.
@@ -35,6 +42,12 @@ type Policy struct {
 	// fence) that replaces the jittered step for this retry. It is used as is:
 	// never jittered, never shortened.
 	ServerDelay func(error) (time.Duration, bool)
+	// OutageMax, when positive, caps the step after a failure to reach the peer
+	// (errors.Unreachable).
+	OutageMax time.Duration
+	// Wake, when set, is read before each attempt; closing the channel ends
+	// the wait that follows it (SleepOrWake).
+	Wake func() <-chan struct{}
 	// OnRetry runs after a failed attempt, before its wait (logging).
 	OnRetry func(attempt int, err error, wait time.Duration)
 	// Name labels the retry metric; Metrics, when set, records each wait
@@ -68,6 +81,10 @@ func Do(ctx context.Context, p Policy, fn func(context.Context) error) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		var woken <-chan struct{}
+		if p.Wake != nil && p.ServerDelay == nil { // a server's delay is never shortened
+			woken = p.Wake() // before fn, so a wake during the attempt counts
+		}
 		err := fn(ctx)
 		if err == nil {
 			return nil
@@ -95,7 +112,7 @@ func Do(ctx context.Context, p Policy, fn func(context.Context) error) error {
 		if p.Metrics != nil {
 			p.Metrics.RecordRetryDelay(ctx, p.Name, wait.Seconds())
 		}
-		if !Sleep(ctx, wait) {
+		if !SleepOrWake(ctx, wait, RetryAfter(err), woken) {
 			return ctx.Err()
 		}
 		step = p.Next(step)
@@ -113,7 +130,11 @@ func (p Policy) wait(step time.Duration, err error) time.Duration {
 	if jitter == nil {
 		jitter = FullJitter
 	}
-	return max(jitter(p.Bound(step)), RetryAfter(err))
+	step = p.Bound(step)
+	if p.OutageMax > 0 && agenterrors.Unreachable(err) {
+		step = min(step, p.OutageMax)
+	}
+	return max(jitter(step), RetryAfter(err))
 }
 
 // RetryAfter is the remaining server-requested wait carried by err (an HTTP
@@ -134,5 +155,24 @@ func Sleep(ctx context.Context, d time.Duration) bool {
 		return false
 	case <-timer.C:
 		return true
+	}
+}
+
+// SleepOrWake is Sleep that closing woken ends early: after a random delay of
+// at most 1s, so callers woken together do not act together, and never before
+// floor or after d. A nil woken never wakes.
+func SleepOrWake(ctx context.Context, d, floor time.Duration, woken <-chan struct{}) bool {
+	start := time.Now()
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	case <-woken:
+		slept := time.Since(start)
+		early := max(floor-slept, FullJitter(wakeSpread))
+		return Sleep(ctx, min(early, d-slept))
 	}
 }

@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	agenterrors "github.com/Cefiro-Labs/cefiro-storage-agent/agent/internal/errors"
 	"github.com/Cefiro-Labs/cefiro-storage-agent/agent/internal/metrics"
 	"github.com/Cefiro-Labs/cefiro-storage-agent/agent/internal/retry"
 	"github.com/Cefiro-Labs/cefiro-storage-agent/protocol/agentwire"
@@ -30,6 +31,10 @@ type Reconnector struct {
 	// Cooldown is the pause between exhausted rounds (avoids a hot loop).
 	// Zero or less means DefaultCooldown.
 	Cooldown time.Duration
+	// OutageCeiling, when positive, replaces the limit of the doubled cooldown
+	// after a failure to reach the API (errors.Unreachable); zero keeps one
+	// limit for every failure.
+	OutageCeiling time.Duration
 	// InitialSpread bounds the random delay before an immediate reconnect (a
 	// round that did not cool down first). When the API restarts every agent
 	// loses its stream in the same instant; without a spread the whole fleet
@@ -92,6 +97,9 @@ type Reconnector struct {
 	// See DownSince.
 	downSince  time.Time
 	lastDownAt time.Time
+	// downPeriod is when the last down period began, kept after the stream is
+	// stably up again (DownPeriod).
+	downPeriod time.Time
 	// renewalAt is when the API ended the stream, stably up, with a planned
 	// renewal of its authorization (agentwire.IsRenewalRequired): no down
 	// period opens while it reopens (Renewing, DownSince; agent-connection
@@ -99,6 +107,29 @@ type Reconnector struct {
 	// Trigger that follows it.
 	renewalAt    time.Time
 	renewalNoted bool
+	// woken is closed, and replaced, by Wake; nil until an attempt reads it.
+	woken chan struct{}
+}
+
+// Wake ends the wait that follows a failed opening, the one in progress or the
+// one an attempt in flight leads to (agent-connection criterion 100). The
+// pause after a short-lived stream is not ended.
+func (r *Reconnector) Wake() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.woken != nil {
+		close(r.woken)
+		r.woken = nil
+	}
+}
+
+func (r *Reconnector) wakeSignal() <-chan struct{} {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.woken == nil {
+		r.woken = make(chan struct{})
+	}
+	return r.woken
 }
 
 // markDownLocked records that the stream went down now. A down that follows
@@ -123,6 +154,9 @@ func (r *Reconnector) markDownLocked(planned bool) {
 		r.renewalAt = time.Time{}
 	case stable:
 		r.downSince = now
+	}
+	if !r.downSince.IsZero() {
+		r.downPeriod = r.downSince
 	}
 	r.lastDownAt = now
 }
@@ -174,6 +208,25 @@ func (r *Reconnector) DownSince() time.Time {
 		r.downSince = time.Time{}
 	}
 	return r.downSince
+}
+
+// DownPeriod returns when the last down period began, zero before the first.
+// Unlike DownSince it stays once the stream is stably up, so an acceptance
+// that comes late still finds it. A planned renewal is a down period only when
+// the reopen took MinStableUp or more (criterion 91).
+func (r *Reconnector) DownPeriod() time.Time {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if !r.renewalAt.IsZero() {
+		reopened := r.lastUp
+		if reopened.Before(r.renewalAt) {
+			reopened = time.Now() // accepted before the loop recorded the reopen
+		}
+		if reopened.Sub(r.renewalAt) >= r.MinStableUp {
+			r.downPeriod = r.renewalAt
+		}
+	}
+	return r.downPeriod
 }
 
 // NoteDown records the error that took the stream down. The Reestablish path
@@ -322,7 +375,7 @@ func (r *Reconnector) run(ctx context.Context, onDown func(), epoch int) {
 	}
 
 	for ctx.Err() == nil {
-		done, err := r.runRound(ctx, onDown)
+		done, woken, err := r.runRound(ctx, onDown)
 		if done {
 			return
 		}
@@ -334,7 +387,7 @@ func (r *Reconnector) run(ctx context.Context, onDown func(), epoch int) {
 		if r.OnRoundFailed != nil {
 			r.OnRoundFailed()
 		}
-		if !r.pause(ctx, err) {
+		if !r.pause(ctx, err, woken) {
 			return
 		}
 	}
@@ -352,7 +405,7 @@ func (r *Reconnector) pauseAfterRejectedActivation(ctx context.Context) (paused,
 		// and that open is this loop's to retry. Like a refused reopen
 		// (runRound), it waits the lease hint before the next lease request.
 		r.mu.Unlock()
-		return true, r.pause(ctx, downErr)
+		return true, r.pause(ctx, downErr, nil)
 	}
 	if r.MinStableUp <= 0 || up.IsZero() || time.Since(up) >= r.MinStableUp || downErr == nil {
 		r.unstableFailures = 0
@@ -366,7 +419,7 @@ func (r *Reconnector) pauseAfterRejectedActivation(ctx context.Context) (paused,
 		return false, true
 	}
 	r.Logger.Warn("Stream repeatedly failed before becoming stable; backing off", "stream", r.Name, "up_for", time.Since(up).String(), "failures", failures, "error", downErr)
-	return true, r.pause(ctx, downErr)
+	return true, r.pause(ctx, downErr, nil)
 }
 
 // DefaultInitialSpread bounds the random delay before an immediate reconnect
@@ -387,11 +440,15 @@ func (r *Reconnector) spread(ctx context.Context) bool {
 	return retry.Sleep(ctx, time.Duration(rand.Int64N(int64(limit))))
 }
 
-func (r *Reconnector) runRound(ctx context.Context, onDown func()) (bool, error) {
+// runRound also returns the wake signal of its last attempt, for the cooldown
+// that follows an exhausted round.
+func (r *Reconnector) runRound(ctx context.Context, onDown func()) (bool, <-chan struct{}, error) {
 	r.mu.Lock()
 	revision := r.revision
 	r.mu.Unlock()
+	var woken <-chan struct{}
 	err := retry.Do(ctx, r.roundPolicy(), func(ctx context.Context) error {
+		woken = r.wakeSignal()
 		err := r.Reestablish(ctx)
 		r.RecordOpenFailure(err)
 		if IsIdentityConflict(err) {
@@ -401,11 +458,11 @@ func (r *Reconnector) runRound(ctx context.Context, onDown func()) (bool, error)
 		return err
 	})
 	if ctx.Err() != nil {
-		return true, err
+		return true, nil, err
 	}
 	if err != nil {
 		r.NoteDown(err)
-		return false, err
+		return false, woken, err
 	}
 	r.mu.Lock()
 	unchanged := r.revision == revision
@@ -413,7 +470,8 @@ func (r *Reconnector) runRound(ctx context.Context, onDown func()) (bool, error)
 	if unchanged && r.OnUp != nil {
 		r.OnUp()
 	}
-	return r.activateRound(ctx, revision, onDown)
+	done, err := r.activateRound(ctx, revision, onDown)
+	return done, nil, err
 }
 
 // roundPolicy is Policy with its defaults: at least one attempt, the stream
@@ -421,6 +479,7 @@ func (r *Reconnector) runRound(ctx context.Context, onDown func()) (bool, error)
 func (r *Reconnector) roundPolicy() retry.Policy {
 	p := r.Policy
 	p.Attempts = max(p.Attempts, 1)
+	p.Wake = r.wakeSignal
 	if p.Name == "" {
 		p.Name = r.Name
 	}
@@ -468,12 +527,13 @@ const DefaultCooldown = 10 * time.Second
 const maxEscalatedCooldown = 5 * time.Minute
 
 // pause waits out the cooldown between rounds, stretching it when err says the
-// rejection is deterministic. Returns false if the context ended during the wait.
-func (r *Reconnector) pause(ctx context.Context, err error) bool {
+// rejection is deterministic. woken, when not nil, ends it early. Returns false
+// if the context ended during the wait.
+func (r *Reconnector) pause(ctx context.Context, err error, woken <-chan struct{}) bool {
 	if !IsIdentityConflict(err) {
 		// Full jitter: agents whose rounds failed together (an API outage)
 		// must not start the next round together.
-		return retry.Sleep(ctx, retry.FullJitter(r.cooldownStep()))
+		return retry.SleepOrWake(ctx, retry.FullJitter(r.cooldownStep()), 0, woken)
 	}
 	// Another live instance owns this agent identity (cloned secret,
 	// replicas>1, zombie pod). The rejection is deterministic until that
@@ -501,6 +561,9 @@ func (r *Reconnector) cooldownStep() time.Duration {
 	ceiling := max(cooldown, maxEscalatedCooldown)
 	r.mu.Lock()
 	failures := r.unstableFailures
+	if r.OutageCeiling > 0 && agenterrors.Unreachable(r.downErr) {
+		ceiling = max(cooldown, r.OutageCeiling)
+	}
 	r.mu.Unlock()
 	for i := 1; i < failures; i++ {
 		cooldown += min(cooldown, ceiling-cooldown) // min(2*cooldown, ceiling) without overflow

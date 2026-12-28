@@ -169,7 +169,7 @@ func TestAClaimDeletedDuringTheScanThatFoundItIsNotPublished(t *testing.T) {
 	claim := watchedClaim("app", "data", "u-1", "ceph-rbd")
 	rm := newClaimRM(claim)
 	d := claimDiscoverer(t, rm)
-	d.publishStorageScope(map[string]map[string]string{}, map[string]bool{"StorageClass/ceph-rbd": true}, map[string]bool{"StorageClass": true}, nil)
+	d.publishStorageScope(map[string]map[string]string{}, map[string]bool{"StorageClass/ceph-rbd": true}, everyKindListed(), nil)
 	rm.during = func() { require.False(t, deliver(t, d, watch.Deleted, claim)) }
 	discardScan(t, d)
 	require.Empty(t, allowed(d, "app"))
@@ -207,6 +207,26 @@ func TestReplayedClaimOfADeletedClassIsDropped(t *testing.T) {
 	// The class was deleted since it was published.
 	rm.set("StorageClass")
 	rm.during = func() { deliver(t, d, watch.Added, watchedClaim("app", "data", "u-1", "ceph-rbd")) }
+	discardScan(t, d)
+	require.Empty(t, allowed(d, "app"))
+}
+
+// The scan listed the claim by its provisioner, which is removed before it
+// publishes with the class gone: only the next scan can drop it.
+func TestReplayThatLeavesOutAListedClaimQueuesTheNextScan(t *testing.T) {
+	claim := watchedClaim("app", "data", "u-1", "ceph-rbd")
+	claim.SetAnnotations(map[string]string{provisionerAnnotations[0]: "rook-ceph.rbd.csi.ceph.com"})
+	bare := watchedClaim("app", "data", "u-1", "ceph-rbd")
+	rm := newClaimRM(claim)
+	d := claimDiscoverer(t, rm)
+	discardScan(t, d)
+
+	rm.set("StorageClass")
+	rm.during = func() { require.False(t, deliver(t, d, watch.Modified, bare)) }
+	discardScan(t, d)
+	require.Equal(t, 1, queuedScans(d))
+
+	rm.set(claimKind, *bare)
 	discardScan(t, d)
 	require.Empty(t, allowed(d, "app"))
 }
@@ -312,4 +332,24 @@ func TestClaimChurnKeepsTheScheduledScansOnly(t *testing.T) {
 	cancel()
 	<-done
 	require.Equal(t, listed, rm.listCount(claimKind))
+}
+
+// Kubernetes records the provisioner by MODIFIED on every claim it provisions.
+// Another provisioner's claims queue no scan, also while one runs.
+func TestForeignClaimChurnDuringScansQueuesNoScan(t *testing.T) {
+	rm := newClaimRM()
+	d := claimDiscoverer(t, rm)
+	discardScan(t, d)
+	for i := range 10 {
+		claim := watchedClaim("ci", "c"+strconv.Itoa(i), "u"+strconv.Itoa(i), "local")
+		provisioned := claim.DeepCopy()
+		provisioned.SetAnnotations(map[string]string{provisionerAnnotations[0]: "rancher.io/local-path"})
+		rm.once = sync.Once{}
+		rm.during = func() {
+			d.processWatchEvent(context.Background(), d.logger, claimGVK, watch.Event{Type: watch.Added, Object: claim}, false)
+			d.processWatchEvent(context.Background(), d.logger, claimGVK, watch.Event{Type: watch.Modified, Object: provisioned}, false)
+		}
+		discardScan(t, d)
+		require.Zero(t, queuedScans(d), "claim %d", i)
+	}
 }

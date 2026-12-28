@@ -5,8 +5,10 @@ import (
 	"crypto/tls"
 	"errors"
 	"net"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Cefiro-Labs/cefiro-storage-agent/agent/internal/grpcutil"
@@ -186,4 +188,31 @@ func TestDialRefusesTLSWithoutConfiguration(t *testing.T) {
 	require.ErrorIs(t, err, errTLSWithoutConfiguration)
 	assert.Nil(t, client)
 	assert.Zero(t, dials.Load(), "the client dialled without a TLS configuration")
+}
+
+// Spec: agent-connection.md, criterion 99. gRPC's own redial backoff, which
+// grows to 2 minutes by default, stays within 30 s and its 20 % jitter.
+func TestDialCapsTheChannelRedialBackoff(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var mu sync.Mutex
+		var dials []time.Time
+		client, err := Dial("passthrough:///api.invalid:443", false, nil, staticTokens("token"),
+			grpc.WithContextDialer(func(context.Context, string) (net.Conn, error) {
+				mu.Lock()
+				defer mu.Unlock()
+				dials = append(dials, time.Now())
+				return nil, errors.New("connection refused")
+			}))
+		require.NoError(t, err)
+		client.Conn().Connect()
+		time.Sleep(10 * time.Minute)
+		client.Close()
+
+		mu.Lock()
+		defer mu.Unlock()
+		require.Greater(t, len(dials), 15)
+		for i := 1; i < len(dials); i++ {
+			require.LessOrEqual(t, dials[i].Sub(dials[i-1]), 36*time.Second, "attempt %d", i)
+		}
+	})
 }

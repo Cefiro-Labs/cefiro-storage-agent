@@ -151,14 +151,16 @@ func commandIDs(results []*v1.CommandResult) []string {
 // Spec: agent-connection.md, Backoff (stream self-reconnect) and criterion
 // 57. The command stream's reconnector is the table's row: rounds of 16
 // attempts from 500 ms × 1.8 to at most 2 minutes with full jitter, a
-// 10-second cooldown, 30 s before an open counts as stable, the default
-// spread; each send is bounded by 30 s (criterion 50).
+// 10-second cooldown, at most 30 s after a failure to reach the API, 30 s
+// before an open counts as stable, the default spread; each send is bounded by 30 s (criterion 50).
 func TestCommandStreamReconnectPolicyIsTheBackoffRow(t *testing.T) {
 	r := testStreamManager(t, nil).reconnector
 	require.Equal(t, retry.Backoff{Initial: 500 * time.Millisecond, Max: 2 * time.Minute, Multiplier: 1.8}, r.Policy.Backoff)
 	require.Equal(t, 16, r.Policy.Attempts)
 	require.Nil(t, r.Policy.Jitter, "full jitter")
 	require.Equal(t, 10*time.Second, r.Cooldown)
+	require.Equal(t, 30*time.Second, r.Policy.OutageMax)
+	require.Equal(t, 30*time.Second, r.OutageCeiling)
 	require.Equal(t, 30*time.Second, r.MinStableUp)
 	require.Zero(t, r.InitialSpread, "the default [0, 1s) spread")
 	require.Equal(t, 30*time.Second, resultSendTimeout)

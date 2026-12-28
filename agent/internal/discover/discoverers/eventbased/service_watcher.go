@@ -196,6 +196,9 @@ func (d *EventBasedCephDiscoverer) serveWatch(ctx context.Context, logger *slog.
 	// watchers costs one extra scan.
 	if *resumeFrom == "" {
 		logger.Info("Watcher connected from now; triggering full scan to reconcile changes since the last listing")
+		if tracksDecidingFields(gvk.Kind) {
+			d.claims.forgetKind(gvk.Kind)
+		}
 		d.TriggerFullScan()
 		*resumeFrom = kube.WatchStartResourceVersion(watcher)
 	} else {

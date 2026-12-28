@@ -10,9 +10,11 @@ import (
 
 	"github.com/Cefiro-Labs/cefiro-storage-agent/agent/internal/grpcutil"
 	"github.com/Cefiro-Labs/cefiro-storage-agent/agent/internal/instance"
+	"github.com/Cefiro-Labs/cefiro-storage-agent/agent/internal/retry"
 	"github.com/Cefiro-Labs/cefiro-storage-agent/protocol/agentwire"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/backoff"
 	"google.golang.org/grpc/connectivity"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
@@ -51,7 +53,13 @@ func Dial(address string, useTLS bool, tlsConfig *tls.Config, tokens TokenSource
 		return nil, errNoTokenSource
 	}
 	authenticate := bearer{tokens: tokens}
+	// gRPC's own redial backoff grows to 2 minutes, and no stream opens before
+	// the transport is back.
+	redial := backoff.DefaultConfig
+	redial.MaxDelay = retry.OutageCap
 	dialOpts := []grpc.DialOption{
+		// MinConnectTimeout is gRPC's default, which ConnectParams replaces.
+		grpc.WithConnectParams(grpc.ConnectParams{Backoff: redial, MinConnectTimeout: 20 * time.Second}),
 		// Compress outbound stream payloads (full-sync ChangeSets) to save bandwidth.
 		grpc.WithDefaultCallOptions(grpc.UseCompressor(gzip.Name)),
 		// Never more often than the API's keepalive enforcement allows

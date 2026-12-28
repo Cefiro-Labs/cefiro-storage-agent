@@ -183,3 +183,16 @@ func TestPodWatchStartsFromNow(t *testing.T) {
 		require.Equal(t, map[string]bool{"CephCluster": false, "Secret": false, "ConfigMap": false, "Pod": true}, fromNow)
 	})
 }
+
+// Spec: ceph-connection-and-collection criterion 31. CollectNow nudges each
+// collectable namespace.
+func TestCollectNowNudgesEveryCollectableNamespace(t *testing.T) {
+	mgr := mgrWithConnInfoDeps(newTestDependencies(), readyConnInfo("a"))
+	b := readyConnInfo("b")
+	mgr.mu.Lock()
+	mgr.conns[b.Namespace] = &b
+	mgr.mu.Unlock()
+	auto := NewCephAutoCollector(mgr, collectorFor(mgr, quietLogger(), time.Minute), quietLogger(), time.Hour, 1)
+	auto.CollectNow()
+	require.ElementsMatch(t, []string{"a", "b"}, mgr.takeUpdates())
+}

@@ -4,12 +4,7 @@
     {
       "id": "agent/internal/discover/discoverers/eventbased/fullscan.go::ScannedKinds",
       "category": "test-support",
-      "reason": "Test-support helper of the data scope and fake-cluster tests (the table of scanned kinds and the scanned class kind); called only from tests, so a production call would make this entry stale and fail this gate."
-    },
-    {
-      "id": "agent/internal/discover/discoverers/eventbased/fullscan.go::scannedClassKind",
-      "category": "test-support",
-      "reason": "Test-support helper of the data scope and fake-cluster tests (the table of scanned kinds and the scanned class kind); called only from tests, so a production call would make this entry stale and fail this gate."
+      "reason": "Test-support helper of the data scope and fake-cluster tests (the table of scanned kinds); called only from tests, so a production call would make this entry stale and fail this gate."
     },
     {
       "id": "agent/internal/k8s/k8stest/clientset.go::NewClientset",

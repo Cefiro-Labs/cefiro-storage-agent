@@ -185,7 +185,7 @@ const (
 	// scans.
 	scanOnMaterialChange
 	// emitRowScanNewClaim emits the row and, on ADDED, also queues a scan,
-	// except for a claim recordClaim can allowlist at once. A
+	// except for a claim or snapshot recordClaim can allowlist at once. A
 	// just-created PVC/VolumeSnapshot is absent from the last scan's storage
 	// allowlist (runFullScan rebuilds it per scan), so the ProvisioningFailed /
 	// CreateSnapshotError events that whole scope exists to surface do not
@@ -196,7 +196,8 @@ const (
 	// not Ceph-backed never enters the allowlist, so it queues none: a CI
 	// cluster creating PVCs all day scanned every 20 s.
 	emitRowScanNewClaim
-	// emitRowScanNewClass emits the row and, on ADDED, also queues a scan. A
+	// emitRowScanNewClass emits the row and, on ADDED (and for an edited
+	// VolumeSnapshotClass, snapshotClassEdited), also queues a scan. A
 	// watch event decides a claim by the classes the last scan published
 	// (agent-data-scope criterion 8), so a claim created before its class
 	// stays undecided, and unreported, until a scan publishes the class: up
@@ -315,8 +316,11 @@ var watchEventPolicies = map[schema.GroupKind]watchEventPolicy{
 // whether it queues a full scan, and whether it emits the object's own row. A
 // kind the table does not list emits its row. A Pod, Deployment or DaemonSet
 // outside the Rook/Ceph stack does neither: the scan never reports it and
-// derives nothing from it (docs/specs/agent-data-scope.md).
-func (d *EventBasedCephDiscoverer) upsertOutcome(gvk schema.GroupVersionKind, obj *unstructured.Unstructured, eventType watch.EventType) (scan, emit bool) {
+// derives nothing from it (docs/specs/agent-data-scope.md). changed and
+// reclassed say how the event altered what decides the object
+// (claimJournal.changed): an unchanged claim, snapshot or snapshot class queues
+// no scan on MODIFIED.
+func (d *EventBasedCephDiscoverer) upsertOutcome(gvk schema.GroupVersionKind, obj *unstructured.Unstructured, eventType watch.EventType, changed, reclassed bool) (scan, emit bool) {
 	if isWorkloadKind(gvk) && !cephStackWorkload(obj) {
 		return false, false
 	}
@@ -331,20 +335,11 @@ func (d *EventBasedCephDiscoverer) upsertOutcome(gvk schema.GroupVersionKind, ob
 		return false, true
 	case emitRowScanNewClaim:
 		if scopedClaimKind(gvk.Kind) {
-			// Reported only when the published classes say Ceph-backed
-			// (agent-data-scope criterion 8). A class no scan has seen yet
-			// queues the scan that decides it on ADDED, and ships nothing.
-			switch d.claimBacking(gvk.Kind, obj.Object) {
-			case backingCeph:
-				return eventType == watch.Added, true
-			case backingUndecided:
-				return eventType == watch.Added, false
-			}
-			return false, false
+			return d.scopedClaimOutcome(gvk, obj, eventType, changed, reclassed)
 		}
 		return eventType == watch.Added && !d.knownNonCephClaim(gvk.Kind, obj.Object), true
 	case emitRowScanNewClass:
-		return eventType == watch.Added, true
+		return eventType == watch.Added || gvk.Kind == agentwire.VolumeSnapshotClassKind && changed && d.snapshotClassEdited(obj), true
 	case emitRowFailoverScope:
 		in, decided := d.getFailoverScope().decide(gvk.Kind, obj.Object)
 		switch {
@@ -362,6 +357,31 @@ func (d *EventBasedCephDiscoverer) upsertOutcome(gvk schema.GroupVersionKind, ob
 	return false, true
 }
 
+// scopedClaimOutcome is upsertOutcome for a claim, a snapshot or a group snapshot.
+func (d *EventBasedCephDiscoverer) scopedClaimOutcome(gvk schema.GroupVersionKind, obj *unstructured.Unstructured, eventType watch.EventType, changed, reclassed bool) (scan, emit bool) {
+	// Reported only when the published classes say Ceph-backed
+	// (agent-data-scope criterion 8). A class no scan has seen yet
+	// queues the scan that decides it on ADDED, and ships nothing.
+	// Read before the classes: a scan that publishes in between is still seen.
+	scanning := d.claims.running()
+	switch d.claimBacking(gvk.Kind, obj.Object) {
+	case backingCeph:
+		// A running scan may have listed an object the watch does not record
+		// before this change; recordClaim clears scan when it journals the change.
+		return eventType == watch.Added || changed && scanning, true
+	case backingUndecided:
+		if eventType == watch.Added {
+			// The default class arrives by MODIFIED, which asks if it must.
+			return !awaitsDefaultClass(obj), false
+		}
+		// The class, and a snapshot's content, may arrive by MODIFIED after
+		// a running scan listed the object.
+		return changed && (scanning || d.boundToUnseenContent(obj) || d.listed(obj)), false
+	}
+	// A running scan may have listed it under the Ceph class it named.
+	return changed && (reclassed && scanning || d.boundToForeignContent(obj) || d.listed(obj)), false
+}
+
 // deliveredDeletionScans applies gvk's deletion policy to a DELETED that
 // reached the change buffer. A kind the table does not list queues a scan.
 func (d *EventBasedCephDiscoverer) deliveredDeletionScans(gvk schema.GroupVersionKind, obj *unstructured.Unstructured) bool {
@@ -369,7 +389,9 @@ func (d *EventBasedCephDiscoverer) deliveredDeletionScans(gvk schema.GroupVersio
 	case deletionNoScan:
 		return false
 	case deletionScansUnlessNonCephClaim:
-		return !d.knownNonCephClaim(gvk.Kind, obj.Object)
+		// Scoped claims/snapshots only reach here when claimBacking returned
+		// backingCeph, which can be via bound content even with a foreign class.
+		return scopedClaimKind(gvk.Kind) || !d.knownNonCephClaim(gvk.Kind, obj.Object)
 	}
 	return true
 }
@@ -377,9 +399,19 @@ func (d *EventBasedCephDiscoverer) deliveredDeletionScans(gvk schema.GroupVersio
 // processResourceEvent handles an ADDED or MODIFIED event of the watch whose
 // context is ctx.
 func (d *EventBasedCephDiscoverer) processResourceEvent(ctx context.Context, gvk schema.GroupVersionKind, obj *unstructured.Unstructured, eventType watch.EventType) {
-	scan, emit := d.upsertOutcome(gvk, obj, eventType)
-	if emit && gvk.Kind == claimKind && d.recordClaim(obj) {
-		scan = false
+	var changed, reclassed bool
+	if tracksDecidingFields(gvk.Kind) {
+		changed, reclassed = d.claims.changed(obj)
+	}
+	scan, emit := d.upsertOutcome(gvk, obj, eventType, changed, reclassed)
+	if emit && scopedClaimKind(gvk.Kind) {
+		// The watch records no group snapshot.
+		if gvk.Kind != agentwire.VolumeGroupSnapshotKind && d.recordClaim(obj) {
+			scan = false
+		} else {
+			// It may have got its class or content since the last scan listed it.
+			scan = scan || changed && d.unlisted(obj)
+		}
 	}
 	if scan {
 		d.TriggerFullScan()
@@ -459,6 +491,9 @@ func (d *EventBasedCephDiscoverer) handleResourceDeletion(ctx context.Context, g
 	if isWorkloadKind(gvk) && !cephStackWorkload(obj) {
 		return
 	}
+	if tracksDecidingFields(gvk.Kind) {
+		d.claims.forget(obj)
+	}
 	// The deletion of a claim or snapshot that is not known Ceph-backed
 	// ships nothing (it was never reported); one whose class is unknown
 	// queues the scan whose stale sweep removes a row it might have left.
@@ -523,11 +558,17 @@ func (d *EventBasedCephDiscoverer) handleResourceDeletion(ctx context.Context, g
 		Metadata: core.ChangeMetadata{ScanTime: time.Now(), ScanType: agentwire.ScanEvent, TotalChanges: len(deleted)},
 		Deleted:  deleted,
 	}
-	forgotten := gvk.Kind == claimKind && d.forgetClaim(obj)
+	settled := false
+	switch gvk.Kind {
+	case claimKind, agentwire.VolumeSnapshotKind:
+		settled = d.forgetClaim(obj)
+	case agentwire.VolumeSnapshotContentKind:
+		settled = d.settledContentDeletion(obj)
+	}
 	// A DROPPED deletion always queues a scan: nothing else removes that row
 	// before the next periodic scan. A delivered one follows its kind's policy,
-	// except a claim already taken out of the allowlist.
-	if !d.sendEvent(ctx, changeSet, core.ChangeTypeDeleted, "deletion", core.EventSourceWatch) || (!forgotten && d.deliveredDeletionScans(gvk, obj)) {
+	// unless there is nothing left for a scan to settle.
+	if !d.sendEvent(ctx, changeSet, core.ChangeTypeDeleted, "deletion", core.EventSourceWatch) || (!settled && d.deliveredDeletionScans(gvk, obj)) {
 		d.TriggerFullScan()
 	}
 }

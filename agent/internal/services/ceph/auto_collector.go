@@ -188,6 +188,14 @@ func (ac *CephAutoCollector) AcceptPGConfirmations(ok bool) { ac.pgConfirmOK.Sto
 // cache would keep the API stale until the next periodic full scan window.
 func (ac *CephAutoCollector) ForceFullRescan() { ac.forceEpoch.Add(1) }
 
+// CollectNow nudges every collectable namespace, so a resync it owes is not
+// left for the next tick. Nudges still pending coalesce.
+func (ac *CephAutoCollector) CollectNow() {
+	for _, ns := range ac.mgr.CollectableNamespaces() {
+		ac.mgr.notifyUpdate(ns)
+	}
+}
+
 // Changes returns a channel to consume resource events when they change relative to the last per-namespace digest.
 func (ac *CephAutoCollector) Changes() <-chan CephResourceChange { return ac.changes }
 

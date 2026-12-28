@@ -42,6 +42,9 @@ type TokenManager struct {
 	nextAttemptAt   time.Time
 	renewalError    error
 	renewalFailures int
+	// throttles counts the 429s that named a wait since the last token or
+	// failure to reach the endpoint.
+	throttles int
 	// rejectionStreak and onSustainedRejection implement
 	// OnSustainedCredentialRejection; nil until armed. Guarded by mu.
 	rejectionStreak      *credentialRejectionStreak

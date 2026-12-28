@@ -6,7 +6,11 @@ import (
 	"time"
 
 	"github.com/Cefiro-Labs/cefiro-storage-agent/agent/internal/cephcontract"
+	"github.com/Cefiro-Labs/cefiro-storage-agent/protocol/agentwire"
+
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 func clusterStatusChange() cephcontract.CephResourceChange {
@@ -33,4 +37,29 @@ func TestRadosResyncAfterDroppedChangesIsRateLimited(t *testing.T) {
 	now = now.Add(radosResyncMinInterval)
 	svc.ReportRadosChange(clusterStatusChange())
 	require.Equal(t, 2, resyncs)
+}
+
+// Spec: ceph-connection-and-collection criterion 31. A stream reopened after a
+// loss has the Ceph state collected at once, at most once per interval; a
+// planned renewal collects nothing early.
+func TestOnlyAReopenAfterALossCollectsAtOnce(t *testing.T) {
+	svc := testReportingServiceWithClient(t, &mockAgentCommandClient{stream: &mockReportChangesStream{}})
+	svc.running = true
+	defer func() { svc.running = false; _ = svc.StopContext(context.Background()) }()
+	now := time.Now()
+	svc.queueProcessor.clock = func() time.Time { return now }
+	nudges := 0
+	svc.radosNudge = func() { nudges++ }
+
+	svc.reconnector.NoteDown(agentwire.RenewalRequired())
+	require.NoError(t, svc.reconnect())
+	require.Zero(t, nudges, "a planned renewal")
+
+	svc.reconnector.NoteDown(status.Error(codes.Unavailable, "API gone"))
+	require.NoError(t, svc.reconnect())
+	require.NoError(t, svc.reconnect())
+	require.Equal(t, 1, nudges, "once per interval")
+	now = now.Add(radosResyncMinInterval)
+	require.NoError(t, svc.reconnect())
+	require.Equal(t, 2, nudges)
 }

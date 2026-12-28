@@ -91,7 +91,7 @@ func TestReconnectorCooldownUsesFullJitter(t *testing.T) {
 			r.unstableFailures = 0
 			r.mu.Unlock()
 			var paused bool
-			d := waited(func() { paused = r.pause(t.Context(), io.EOF) })
+			d := waited(func() { paused = r.pause(t.Context(), io.EOF, nil) })
 			if !paused {
 				t.Fatal("pause ended early")
 			}

@@ -7,6 +7,7 @@ import (
 	"net"
 
 	"golang.org/x/oauth2"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
 
@@ -36,6 +37,30 @@ func ExternalConnectionFailure(err error) bool {
 	}
 	_, remote := status.FromError(err)
 	return remote
+}
+
+// Unreachable reports whether err is a failure to reach the peer rather than
+// its decision: gRPC Unavailable or DeadlineExceeded, a deadline, a network
+// error, a cut connection or a 5xx of the token endpoint. A TLS alert from the
+// peer, such as a refused client certificate, is its decision. The waits after
+// a failure to reach are short (agent-connection criterion 99).
+func Unreachable(err error) bool {
+	var oauth *oauth2.RetrieveError
+	if errors.As(err, &oauth) {
+		return oauth.Response != nil && oauth.Response.StatusCode >= 500
+	}
+	switch status.Code(err) {
+	case codes.Unavailable, codes.DeadlineExceeded:
+		return true
+	}
+	// crypto/tls reports the peer's alert as this operation.
+	var alert *net.OpError
+	if errors.As(err, &alert) && alert.Op == "remote error" {
+		return false
+	}
+	var network net.Error
+	return errors.As(err, &network) || errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)
 }
 
 // localFailure marks a failure the agent detected in itself.

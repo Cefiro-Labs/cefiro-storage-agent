@@ -115,6 +115,9 @@ type Hooks struct {
 	// shutdown notification, so it never borrows NewService's shutdown: the
 	// exit names its own reason.
 	Restart func(reason string)
+	// Restored runs when the command stream is accepted again after it was
+	// lost (agent-connection criterion 100). It must not block.
+	Restored func()
 }
 
 // TelemetryExport is the agent's exporter as the command stream uses it: the
@@ -503,6 +506,7 @@ func (s *Service) SetHooks(hooks Hooks) error {
 		return errHooksAfterStart
 	}
 	s.commandDispatcher.hooks = hooks
+	s.streamManager.restored = hooks.Restored
 	return nil
 }
 

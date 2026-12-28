@@ -1,17 +1,28 @@
 package auth
 
 import (
+	agenterrors "github.com/Cefiro-Labs/cefiro-storage-agent/agent/internal/errors"
 	"github.com/Cefiro-Labs/cefiro-storage-agent/agent/internal/retry"
 	"github.com/Cefiro-Labs/cefiro-storage-agent/protocol/agentwire"
 	"errors"
 	"fmt"
 	"golang.org/x/oauth2"
+	"net/http"
 	"time"
 )
 
 // renewalBackoff is the shared cooldown after a failed renewal: 5s doubling to
 // at most 5 minutes, jittered into each step's last quarter.
 var renewalBackoff = retry.Backoff{Initial: 5 * time.Second, Max: 5 * time.Minute, Multiplier: 2}
+
+// renewalOutageFailures is the furthest an unreachable or 5xx endpoint takes
+// the doubling: its fourth step, 40s. Longer than a stream's cap on purpose,
+// so that a fleet in an outage stays well under the API's token limit.
+const renewalOutageFailures = 4
+
+// renewalFreeThrottles is how many 429s that name a wait are retried after it
+// before the doubling climbs (agent-connection criterion 102).
+const renewalFreeThrottles = 4
 
 // renewalTime schedules a renewal ahead of expiry by min(5m, lifetime/5): a
 // short-lived token is renewed in its last fifth, a long-lived one 5 minutes
@@ -94,16 +105,40 @@ func (tm *TokenManager) recordRenewalOutcome(err error) {
 func (tm *TokenManager) recordRenewalBackoffLocked(err error) {
 	if err == nil {
 		tm.renewalFailures = 0
+		tm.throttles = 0
 		tm.renewalError = nil
 		tm.nextAttemptAt = time.Time{}
 		return
 	}
-	tm.renewalFailures = min(tm.renewalFailures+1, 7)
-	delay := retry.JitterDelay(renewalBackoff.Step(tm.renewalFailures))
+	var retryAfter time.Duration
+	var freeThrottle bool
 	var response *oauth2.RetrieveError
 	if errors.As(err, &response) && response.Response != nil {
-		delay = max(delay, agentwire.RetryAfter(response.Response.Header.Get("Retry-After"), time.Now()))
+		retryAfter = agentwire.RetryAfter(response.Response.Header.Get("Retry-After"), time.Now())
+		if retryAfter > 0 && response.Response.StatusCode == http.StatusTooManyRequests {
+			// Agents behind one address are refused together and told the
+			// same wait, so each returns at its own time after it.
+			retryAfter = min(retryAfter+retry.FullJitter(retryAfter/2), renewalBackoff.Max)
+			tm.throttles++
+			freeThrottle = tm.throttles <= renewalFreeThrottles
+		}
 	}
+	// An endpoint that did not decide anything is asked again soon; one that
+	// refused this client, or named a wait, keeps the full doubling.
+	outage := retryAfter == 0 && agenterrors.Unreachable(err)
+	limit := 7
+	if outage {
+		limit = renewalOutageFailures
+		tm.throttles = 0 // the refusals before an outage do not count after it
+	}
+	if tm.renewalFailures < limit && !freeThrottle {
+		tm.renewalFailures++
+	}
+	step := renewalBackoff.Step(tm.renewalFailures)
+	if outage {
+		step = min(step, renewalBackoff.Step(renewalOutageFailures))
+	}
+	delay := max(retry.JitterDelay(step), retryAfter)
 	tm.renewalError = err
 	tm.nextAttemptAt = time.Now().Add(delay)
 }
