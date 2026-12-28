@@ -6,6 +6,25 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-28
+
+**The agent reconnects sooner after an outage and does much less work in clusters that create and delete snapshots constantly.**
+
+### Changed
+
+- **Reconnection:** After the platform was unreachable, both agent streams come back sooner: typically about 23 seconds after a 150-second outage, instead of over two minutes. While it is down, the agent retries more often than before. A client certificate that the platform refuses still backs off for up to 5 minutes.
+- **Snapshot discovery:** Creating or deleting a Ceph-backed `VolumeSnapshot` updates the storage allowlist incrementally instead of queuing a full cluster scan, which lowers CPU use and load on the Kubernetes API. Whatever the watch cannot decide still queues a scan.
+
+### Fixed
+
+- **Claims and snapshots reported late:** A claim that gets its class while a scan runs, a snapshot moved to another class and changes to group snapshots no longer wait for the next scheduled scan. After a failed list, one more scan is queued to recover what it missed.
+- **Volumes of other storage drivers:** They no longer queue a full scan each while another scan is running.
+
+### Good to know when updating
+
+- **Order:** Update Cefiro Storage Platform to 1.2.0 before the agent. Against an older platform the agent works, but it can reconnect more slowly in some cases.
+- **Snapshots deleted through GitOps:** When a merged change deletes a snapshot, its confirmation can take up to one `discovery.full_scan_interval` (5 minutes by default).
+
 ## [1.1.0] - 2026-12-26
 
 ### Changed
@@ -49,6 +68,7 @@ The first release of Cefiro Storage Agent. It replaces the releases published as
 - **Runtime-only image:** It runs as the fixed user `65532` and ships no account tools.
 - **Signed artifacts:** The image and the chart are signed with Cosign. The image carries an SBOM and provenance.
 
-[Unreleased]: https://github.com/Cefiro-Labs/cefiro-storage-agent/compare/v1.1.0...HEAD
+[Unreleased]: https://github.com/Cefiro-Labs/cefiro-storage-agent/compare/v1.2.0...HEAD
+[1.2.0]: https://github.com/Cefiro-Labs/cefiro-storage-agent/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/Cefiro-Labs/cefiro-storage-agent/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/Cefiro-Labs/cefiro-storage-agent/releases/tag/v1.0.0

@@ -4,7 +4,7 @@ description: Cefiro Storage agent — runs inside the customer's Kubernetes clus
 type: application
 # version = chart version, appVersion = the Cefiro release it defaults to.
 version: 0.2.0
-appVersion: "1.1.0"
+appVersion: "1.2.0"
 kubeVersion: ">=1.25.0-0"
 home: https://github.com/Cefiro-Labs/cefiro-storage-agent
 sources:
