@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Cefiro-Labs/cefiro-storage-agent/agent/internal/config"
@@ -35,6 +36,7 @@ func (r *parallelEventRM) ListResources(ctx context.Context, gvk schema.GroupVer
 	}
 	defer r.inFlight.Add(-1)
 
+	// Hold each request until all runnable scan workers have started in the synctest bubble.
 	time.Sleep(10 * time.Millisecond)
 	if r.failNS[opts.Namespace] {
 		return nil, errors.New("apiserver timeout")
@@ -43,6 +45,10 @@ func (r *parallelEventRM) ListResources(ctx context.Context, gvk schema.GroupVer
 }
 
 func TestScanEvents_ParallelNamespacesPartialFailureAndBoundedBatches(t *testing.T) {
+	synctest.Test(t, testScanEvents_ParallelNamespacesPartialFailureAndBoundedBatches)
+}
+
+func testScanEvents_ParallelNamespacesPartialFailureAndBoundedBatches(t *testing.T) {
 	byNS := map[string][]string{"rook-ceph": {"Pod:mon-a"}}
 	storage := map[string]map[string]string{}
 	failNS := map[string]bool{"tenant-005": true, "tenant-017": true, "tenant-031": true}

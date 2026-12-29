@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Cefiro-Labs/cefiro-storage-agent/agent/internal/config"
@@ -52,24 +53,28 @@ func TestCheckRbacPermissions_ParallelDeterministicAndPermanent(t *testing.T) {
 	})
 
 	t.Run("optional denials keep deterministic order", func(t *testing.T) {
-		var logs bytes.Buffer
-		client := &fakeK8sClient{a: &customSSARClient{fn: func(_ context.Context, a authorizationv1.ResourceAttributes) (bool, error) {
-			if a.Resource == "a-opt" {
-				time.Sleep(15 * time.Millisecond)
-				return false, nil
-			}
-			if a.Resource == "c-opt" {
-				return false, nil
-			}
-			return true, nil
-		}}}
-		c := New(slog.New(slog.NewTextHandler(&logs, nil)), client, &fakeTM{}, config.APIConfig{}, access...)
-		require.NoError(t, c.checkRbacPermissions(context.Background()))
-		require.Contains(t, logs.String(), "[list a-opt list c-opt]")
+		synctest.Test(t, func(t *testing.T) {
+			var logs bytes.Buffer
+			client := &fakeK8sClient{a: &customSSARClient{fn: func(_ context.Context, a authorizationv1.ResourceAttributes) (bool, error) {
+				if a.Resource == "a-opt" {
+					// Virtual time advances only after the other reviews settle.
+					time.Sleep(time.Millisecond)
+					return false, nil
+				}
+				if a.Resource == "c-opt" {
+					return false, nil
+				}
+				return true, nil
+			}}}
+			c := New(slog.New(slog.NewTextHandler(&logs, nil)), client, &fakeTM{}, config.APIConfig{}, access...)
+			require.NoError(t, c.checkRbacPermissions(t.Context()))
+			require.Contains(t, logs.String(), "[list a-opt list c-opt]")
+		})
 	})
 
 	t.Run("required denial is not masked by synthetic cancel", func(t *testing.T) {
 		var inFlight, maxInFlight atomic.Int32
+		firstStarted := make(chan struct{})
 		client := &fakeK8sClient{a: &customSSARClient{fn: func(ctx context.Context, a authorizationv1.ResourceAttributes) (bool, error) {
 			cur := inFlight.Add(1)
 			for {
@@ -80,17 +85,24 @@ func TestCheckRbacPermissions_ParallelDeterministicAndPermanent(t *testing.T) {
 			}
 			defer inFlight.Add(-1)
 			if a.Resource == "b-req" {
+				close(firstStarted)
 				<-ctx.Done()
 				return false, ctx.Err()
 			}
 			if a.Resource == "d-req" {
-				time.Sleep(5 * time.Millisecond)
+				select {
+				case <-firstStarted:
+				case <-ctx.Done():
+					return false, ctx.Err()
+				}
 				return false, nil
 			}
 			return true, nil
 		}}}
 		c := New(slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil)), client, &fakeTM{}, config.APIConfig{}, access...)
-		err := c.checkRbacPermissions(context.Background())
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		err := c.checkRbacPermissions(ctx)
 		require.Error(t, err)
 		var denied *permissionDeniedError
 		require.ErrorAs(t, err, &denied)

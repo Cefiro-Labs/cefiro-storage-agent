@@ -9,6 +9,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	agenterrors "github.com/Cefiro-Labs/cefiro-storage-agent/agent/internal/errors"
@@ -52,6 +53,10 @@ func fullTrailer(scanTime time.Time, totalBatches int) *v1.ChangeSet {
 }
 
 func TestSendWorker_PipelinedReceiptsAndFinalBatchBarrier(t *testing.T) {
+	synctest.Test(t, testSendWorker_PipelinedReceiptsAndFinalBatchBarrier)
+}
+
+func testSendWorker_PipelinedReceiptsAndFinalBatchBarrier(t *testing.T) {
 	const batches = 40
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	qp := NewQueueProcessor(batches+2, logger, agenterrors.NewErrorHandler(logger), nil)
@@ -88,9 +93,8 @@ func TestSendWorker_PipelinedReceiptsAndFinalBatchBarrier(t *testing.T) {
 			}
 		}
 		ackWG.Add(1)
-		go func() {
+		time.AfterFunc(15*time.Millisecond, func() {
 			defer ackWG.Done()
-			time.Sleep(15 * time.Millisecond)
 			inFlight.Add(-1)
 			if id != "trailer" {
 				ackedCount.Add(1)
@@ -99,7 +103,7 @@ func TestSendWorker_PipelinedReceiptsAndFinalBatchBarrier(t *testing.T) {
 			if id == "trailer" {
 				close(trailerAcked)
 			}
-		}()
+		})
 		return nil
 	})
 
@@ -128,6 +132,10 @@ func TestSendWorker_PipelinedReceiptsAndFinalBatchBarrier(t *testing.T) {
 }
 
 func TestSendWorker_MidScanRejectionPoisonsBeforeTrailer(t *testing.T) {
+	synctest.Test(t, testSendWorker_MidScanRejectionPoisonsBeforeTrailer)
+}
+
+func testSendWorker_MidScanRejectionPoisonsBeforeTrailer(t *testing.T) {
 	const batches = 20
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	qp := NewQueueProcessor(batches+2, logger, agenterrors.NewErrorHandler(logger), nil)
@@ -146,15 +154,14 @@ func TestSendWorker_MidScanRejectionPoisonsBeforeTrailer(t *testing.T) {
 			trailerSent.Store(true)
 		}
 		ackWG.Add(1)
-		go func() {
+		time.AfterFunc(10*time.Millisecond, func() {
 			defer ackWG.Done()
-			time.Sleep(10 * time.Millisecond)
 			st := agentwire.StatusAck
 			if id == "b-12" {
 				st = agentwire.StatusRejected
 			}
 			qp.handleResponse(&v1.ChangeResponse{Status: st, MessageId: id, Message: "bad row"})
-		}()
+		})
 		return nil
 	})
 
@@ -175,6 +182,10 @@ func TestSendWorker_MidScanRejectionPoisonsBeforeTrailer(t *testing.T) {
 }
 
 func TestSendWorker_MidScanStreamDropPoisonsCycleAndExitsFast(t *testing.T) {
+	synctest.Test(t, testSendWorker_MidScanStreamDropPoisonsCycleAndExitsFast)
+}
+
+func testSendWorker_MidScanStreamDropPoisonsCycleAndExitsFast(t *testing.T) {
 	const batches = 50
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	qp := NewQueueProcessor(batches+2, logger, agenterrors.NewErrorHandler(logger), nil)
@@ -197,11 +208,10 @@ func TestSendWorker_MidScanStreamDropPoisonsCycleAndExitsFast(t *testing.T) {
 		}
 		id := cs.GetMetadata().GetMessageId()
 		ackWG.Add(1)
-		go func() {
+		time.AfterFunc(10*time.Millisecond, func() {
 			defer ackWG.Done()
-			time.Sleep(10 * time.Millisecond)
 			qp.handleResponse(&v1.ChangeResponse{Status: agentwire.StatusAck, MessageId: id})
-		}()
+		})
 		return nil
 	})
 

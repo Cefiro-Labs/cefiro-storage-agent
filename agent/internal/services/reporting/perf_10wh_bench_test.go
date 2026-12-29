@@ -140,7 +140,7 @@ func Benchmark10WH_ReportChangesWAN50Batches100msRTT(b *testing.B) {
 			ackWG.Add(1)
 			go func() {
 				defer ackWG.Done()
-				time.Sleep(rtt)
+				time.Sleep(rtt) // Model the WAN round trip measured by this benchmark.
 				qp.handleResponse(&v1.ChangeResponse{Status: agentwire.StatusAck, MessageId: id})
 				if id == "trailer" {
 					close(trailerAcked)
@@ -223,7 +223,7 @@ func Benchmark10WH_ReportChangesDropAt25of50(b *testing.B) {
 			ackWG.Add(1)
 			go func() {
 				defer ackWG.Done()
-				time.Sleep(rtt)
+				time.Sleep(rtt) // Model the WAN round trip measured by this benchmark.
 				qp.handleResponse(&v1.ChangeResponse{Status: agentwire.StatusAck, MessageId: id})
 			}()
 			return nil
