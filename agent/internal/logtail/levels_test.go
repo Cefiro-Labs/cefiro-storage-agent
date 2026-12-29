@@ -3,7 +3,9 @@ package logtail
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -129,17 +131,22 @@ func TestReadForbiddenLogsWarn(t *testing.T) {
 	assert.Equal(t, 2, warned("rook-ceph", "server_error"))
 }
 
-// testReadCutByCollectionBudget reads a pod whose "a-slow" container takes
-// most of the tick's collection budget before its lines come back, and whose
-// "b-cut" container's read then runs into the budget: that read is routine. A
-// pod with only "b-cut" has its first read cut by the budget: a slow read,
-// warned as a timeout.
+// testReadCutByCollectionBudget reads a pod whose slow wave takes most of the
+// tick's collection budget before its lines come back, and whose "b-cut"
+// container's read then runs into the budget: that read is routine. A pod with
+// only "b-cut" has its first read cut by the budget: a slow read, warned as a
+// timeout.
 func testReadCutByCollectionBudget(t *testing.T) {
+	afterWave := make([]string, 0, logPollWorkers+1)
+	for i := range logPollWorkers {
+		afterWave = append(afterWave, fmt.Sprintf("a-slow-%02d", i))
+	}
+	afterWave = append(afterWave, "b-cut")
 	for name, tc := range map[string]struct {
 		containers []string
 		warned     int
 	}{
-		"after an earlier read": {[]string{"a-slow", "b-cut"}, 0},
+		"after an earlier read": {afterWave, 0},
 		"the tick's first read": {[]string{"b-cut"}, 1},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -152,10 +159,13 @@ func testReadCutByCollectionBudget(t *testing.T) {
 				}
 				s := newTestService(t, fake.NewSimpleClientset(pod), &fakeAgentCommandClient{})
 				s.logger = logger
-				reads := 0
+				var reads atomic.Int32
 				s.readLogs = func(ctx context.Context, _, _, container string, wm watermark, _ int) ([]*pb.LogEntry, watermark, int, time.Time, error) {
-					reads++
-					if container == "a-slow" {
+					reads.Add(1)
+					if strings.HasPrefix(container, "a-slow-") {
+						// Complete just before the collection deadline so b-cut
+						// starts after an earlier read and gets cut by the
+						// collection budget rather than its per-container bound.
 						time.Sleep(s.budgets.collection - time.Second)
 						return nil, wm, 0, time.Time{}, nil
 					}
@@ -163,7 +173,7 @@ func testReadCutByCollectionBudget(t *testing.T) {
 					return nil, wm, 0, time.Time{}, ctx.Err()
 				}
 				s.tick(context.Background())
-				require.Equal(t, len(tc.containers), reads, "every container was read")
+				require.EqualValues(t, len(tc.containers), reads.Load(), "every container was read")
 				warnings := rec.records("WARN", "pod log read failed")
 				require.Len(t, warnings, tc.warned)
 				if tc.warned > 0 {

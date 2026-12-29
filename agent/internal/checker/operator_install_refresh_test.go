@@ -13,31 +13,36 @@ import (
 	"github.com/stretchr/testify/require"
 	authorizationv1 "k8s.io/api/authorization/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/client-go/kubernetes/fake"
 	authv1 "k8s.io/client-go/kubernetes/typed/authorization/v1"
 )
 
 // gatedSSAR answers reviews with allowed; while gate is non-nil every review
-// waits for it to close.
+// waits for it to close. It implements AuthorizationClient directly rather than
+// via fake.Clientset, whose internal RWMutex would serialize concurrent reviews.
 type gatedSSAR struct {
+	authv1.AuthorizationV1Interface
 	mu      sync.Mutex
 	allowed bool
 	gate    chan struct{}
 	calls   atomic.Int32
 }
 
-func (g *gatedSSAR) client() *fake.Clientset {
-	return ssarClient(func(review *authorizationv1.SelfSubjectAccessReview) error {
-		g.calls.Add(1)
-		g.mu.Lock()
-		gate, allowed := g.gate, g.allowed
-		g.mu.Unlock()
-		if gate != nil {
-			<-gate
-		}
-		review.Status.Allowed = allowed
-		return nil
-	})
+func (g *gatedSSAR) client() AuthorizationClient { return g }
+
+func (g *gatedSSAR) AuthorizationV1() authv1.AuthorizationV1Interface { return g }
+
+func (g *gatedSSAR) SelfSubjectAccessReviews() authv1.SelfSubjectAccessReviewInterface { return g }
+
+func (g *gatedSSAR) Create(_ context.Context, review *authorizationv1.SelfSubjectAccessReview, _ metav1.CreateOptions) (*authorizationv1.SelfSubjectAccessReview, error) {
+	g.calls.Add(1)
+	g.mu.Lock()
+	gate, allowed := g.gate, g.allowed
+	g.mu.Unlock()
+	if gate != nil {
+		<-gate
+	}
+	review.Status.Allowed = allowed
+	return review, nil
 }
 
 // A capabilities request must not wait on the access reviews when a cached
@@ -102,7 +107,7 @@ func TestWarmReturnsWithoutWaitingForTheReviews(t *testing.T) {
 		probe.Warm(context.Background())
 		require.Zero(t, time.Since(start), "Warm waited for the reviews")
 		synctest.Wait()
-		require.EqualValues(t, 1, ssar.calls.Load(), "the refresh started and waits on the first review")
+		require.EqualValues(t, len(operatorInstallPermissions), ssar.calls.Load(), "the refresh started and waits on the concurrent reviews")
 
 		answer := make(chan bool, 1)
 		go func() { answer <- probe.OperatorInstallRBACMissing(context.Background()) }()

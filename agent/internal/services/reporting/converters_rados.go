@@ -2,9 +2,11 @@
 package reporting
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"strconv"
+	"unicode/utf8"
 
 	"github.com/Cefiro-Labs/cefiro-storage-agent/protocol/agentwire"
 	"github.com/Cefiro-Labs/cefiro-storage-agent/protocol/resourcewire"
@@ -31,6 +33,11 @@ func radosChangeSet(changes []*v1.ResourceChange, meta *v1.ChangeMetadata) *v1.C
 // processors read it with, accepts the very document sent, so the agent never
 // sends a dump the API refuses (criterion 46).
 func (c *Converters) singleStruct(ch CephResourceChange, spec agentwire.RadosResource, payload []byte, meta *v1.ChangeMetadata) (*v1.ChangeSet, error) {
+	if !c.withStruct() {
+		if cs, handled, err := singleStructRaw(ch, spec, payload, meta); handled {
+			return cs, err
+		}
+	}
 	rc, err := c.change(spec.Kind, ch.Namespace, "", ch.Digest, payload)
 	if err != nil {
 		return nil, fmt.Errorf("invalid JSON for %s: %w", ch.Resource, err)
@@ -45,6 +52,31 @@ func (c *Converters) singleStruct(ch CephResourceChange, spec agentwire.RadosRes
 		}
 	}
 	return radosChangeSet([]*v1.ResourceChange{rc}, meta), nil
+}
+
+// singleStructRaw handles clean raw-JSON-only RADOS objects without decoding
+// into map[string]any and re-marshaling; non-object payloads, invalid UTF-8,
+// or payloads with U+0000 return handled=false so singleStruct uses the full
+// fallback path.
+func singleStructRaw(ch CephResourceChange, spec agentwire.RadosResource, payload []byte, meta *v1.ChangeMetadata) (*v1.ChangeSet, bool, error) {
+	raw := payload
+	if len(raw) == 0 {
+		raw = []byte("{}")
+	}
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' || hasNUL(trimmed) || !utf8.Valid(trimmed) {
+		return nil, false, nil
+	}
+	if !json.Valid(trimmed) {
+		return nil, false, nil
+	}
+	if spec.Shape == agentwire.RadosDaemonDump {
+		if err := validateDaemonDumpJSON(spec.Kind, trimmed); err != nil {
+			return nil, true, fmt.Errorf("invalid %s observation: %w", ch.Resource, err)
+		}
+	}
+	rc := wireChange(spec.Kind, ch.Namespace, "", agentwire.ChangeUpdated, ch.Digest, nil, trimmed)
+	return radosChangeSet([]*v1.ResourceChange{rc}, meta), true, nil
 }
 
 // BuildChangeSetFromRadosChange builds a proto ChangeSet from a RADOS collector change
@@ -153,20 +185,19 @@ func componentIdentity(field string, v any) string {
 // buildComponentMetadataChanges builds one change per component (mon, mgr,
 // osd, mds) under the table's fan-out kind, named by its IDField.
 func (c *Converters) buildComponentMetadataChanges(resource, namespace string, payload []byte) ([]*v1.ResourceChange, error) {
-	// Parse the metadata array
-	var metadataArray []map[string]interface{}
-	if err := resourcewire.Unmarshal(payload, &metadataArray); err != nil {
-		return nil, fmt.Errorf("failed to unmarshal metadata array: %w", err)
-	}
 	spec, ok := agentwire.LookupRadosResource(resource)
 	if !ok || spec.Shape != agentwire.RadosComponentMetadata {
 		return nil, fmt.Errorf("unknown metadata resource: %s", resource)
 	}
 	kind, nameField := spec.FanoutKinds[0], spec.IDField
-
+	// Keep identity, canonical bytes and resource version identical across
+	// negotiations. c.change omits the Struct for raw-only peers.
+	var metadataArray []map[string]interface{}
+	if err := resourcewire.Unmarshal(payload, &metadataArray); err != nil {
+		return nil, fmt.Errorf("failed to unmarshal metadata array: %w", err)
+	}
 	changes := make([]*v1.ResourceChange, 0, len(metadataArray))
 	for _, metadata := range metadataArray {
-		// Extract the component name/id
 		componentName := componentIdentity(nameField, metadata[nameField])
 		if componentName == "" {
 			c.logger.Warn("skipping metadata entry without a valid name or id", "resource", resource)
@@ -178,7 +209,6 @@ func (c *Converters) buildComponentMetadataChanges(resource, namespace string, p
 			c.logger.Warn("failed to marshal metadata", "resource", resource, "name", componentName, "error", err)
 			continue
 		}
-		// Versioned by the digest of its own content.
 		rc, err := c.change(kind, namespace, componentName, digestJSON(contentBytes), contentBytes)
 		if err != nil {
 			c.logger.Warn("failed to convert metadata to struct", "resource", resource, "name", componentName, "error", err)
@@ -186,6 +216,5 @@ func (c *Converters) buildComponentMetadataChanges(resource, namespace string, p
 		}
 		changes = append(changes, rc)
 	}
-
 	return changes, nil
 }

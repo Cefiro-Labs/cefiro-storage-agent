@@ -2,6 +2,7 @@ package logtail
 
 import (
 	"context"
+	"sync"
 	"testing"
 	"time"
 
@@ -37,11 +38,17 @@ func runFairnessCase(t *testing.T, multiNamespace bool) {
 	}
 	client := &fakeAgentCommandClient{}
 	s := newTestService(t, fake.NewSimpleClientset(objects...), client)
+	// Cap tick budget to one minimum read so one noisy container exhausts the
+	// tick and the ring cursor must advance across ticks to prevent starvation.
+	s.cfg.MaxBatchBytes = maxLineBytes
 	s.namespaces = func() []string { return namespaces }
+	var mu sync.Mutex
 	reads := map[string]int{}
 	s.readLogs = func(_ context.Context, ns, pod, container string, wm watermark, budget int) ([]*pb.LogEntry, watermark, int, time.Time, error) {
 		key := ns + "/" + pod + "/" + container
+		mu.Lock()
 		reads[key]++
+		mu.Unlock()
 		return []*pb.LogEntry{{Namespace: ns, Pod: pod, Container: container, Line: "busy"}}, watermark{ts: time.Now(), lineAtTS: 1}, budget, time.Time{}, nil
 	}
 	sourceCount := 3 * len(namespaces)

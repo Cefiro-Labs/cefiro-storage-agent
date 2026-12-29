@@ -17,6 +17,8 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Cefiro-Labs/cefiro-storage-agent/agent/internal/metricbatch"
@@ -36,6 +38,9 @@ const (
 	collectInterval = 30 * time.Second
 	// cycleBudget bounds one collection, whatever the kubelet reads do.
 	cycleBudget = 45 * time.Second
+	// collectWorkers bounds concurrent per-node kubelet summary reads,
+	// matching kubelet.Client's probeWorkers.
+	collectWorkers = 16
 	// summaryPath is the kubelet Summary API the collector reads.
 	summaryPath = "/stats/summary"
 )
@@ -139,24 +144,17 @@ func (c *Collector) collectOnce(ctx context.Context) {
 	}
 	slices.SortStableFunc(ring, func(a, b *corev1.Node) int { return strings.Compare(a.Name, b.Name) })
 	ring = slices.CompactFunc(ring, func(a, b *corev1.Node) bool { return a.Name == b.Name })
+	if len(ring) == 0 {
+		return
+	}
 	start := sort.Search(len(ring), func(i int) bool { return ring[i].Name > c.lastNode })
-	for i := range ring {
-		if ctx.Err() != nil {
-			break
-		}
-		node := ring[(start+i)%len(ring)]
-		c.lastNode = node.Name
-		raw, err := c.kubelet.Get(ctx, node, summaryPath)
-		if err != nil {
-			c.logger.Debug("kubelet summary fetch failed", "node", node.Name, "error", err)
+	results := c.fetchRing(ctx, ring, start, ts)
+	for i := range results {
+		if !results[i].attempted {
 			continue
 		}
-		series, err := buildSeries(node.Name, raw, ts)
-		if err != nil {
-			c.logger.Debug("kubelet summary parse failed", "node", node.Name, "error", err)
-			continue
-		}
-		batch = append(batch, series...)
+		c.lastNode = ring[(start+i)%len(ring)].Name
+		batch = append(batch, results[i].series...)
 	}
 	if len(batch) == 0 {
 		if len(nodes.Items) > 0 {
@@ -174,6 +172,50 @@ func (c *Collector) collectOnce(ctx context.Context) {
 		// and a three-label series always fits a message.
 		c.logger.Debug("failed to stream node-fs metrics", "error", err, "series", len(batch))
 	}
+}
+
+type nodeFetchResult struct {
+	attempted bool
+	series    []*pb.TimeSeries
+}
+
+func (c *Collector) fetchRing(ctx context.Context, ring []*corev1.Node, start int, ts int64) []nodeFetchResult {
+	results := make([]nodeFetchResult, len(ring))
+	workers := min(collectWorkers, len(ring))
+	var next atomic.Int64
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for range workers {
+		go func() {
+			defer wg.Done()
+			background.Recover(c.logger, "nodefs", "collect", func() {
+				for {
+					if ctx.Err() != nil {
+						return
+					}
+					i := int(next.Add(1) - 1)
+					if i >= len(ring) {
+						return
+					}
+					node := ring[(start+i)%len(ring)]
+					results[i].attempted = true
+					raw, err := c.kubelet.Get(ctx, node, summaryPath)
+					if err != nil {
+						c.logger.Debug("kubelet summary fetch failed", "node", node.Name, "error", err)
+						continue
+					}
+					series, err := buildSeries(node.Name, raw, ts)
+					if err != nil {
+						c.logger.Debug("kubelet summary parse failed", "node", node.Name, "error", err)
+						continue
+					}
+					results[i].series = series
+				}
+			})
+		}()
+	}
+	wg.Wait()
+	return results
 }
 
 // errNoKubelet is returned when the collector has no KubeletGetter. There is no

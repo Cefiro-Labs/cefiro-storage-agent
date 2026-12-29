@@ -48,70 +48,72 @@ const (
 	sigName = `[A-Za-z0-9_.\-]*sig(?:nature)?`
 )
 
+type hintKind uint8
+
+const (
+	hintExact hintKind = iota
+	hintFold
+	hintSig
+	hintCredName
+	hintKeyBase64
+	hintKeyCutTail
+	hintBearerBasic
+)
+
 // pattern is one credential shape. It runs only when the line holds one of
-// its hints (searched lowercase, or as-is when exact): Go's regexp is an NFA,
+// its hints (searched allocation-free on ASCII lines, falling back to
+// strings.ToLower when non-ASCII bytes are present): Go's regexp is an NFA,
 // and running every pattern on every line cost tens of nanoseconds per byte,
 // too much for the log volume of a large cluster.
 type pattern struct {
-	re    *regexp.Regexp
-	with  string
-	hints []string
-	exact bool
+	re   *regexp.Regexp
+	with string
+	hint string
+	kind hintKind
 }
-
-var (
-	nameHints   = []string{"pass", "secret", "token", "key"}
-	keyHints    = []string{"key"}
-	authHints   = []string{"authorization"}
-	bearerHints = []string{"bearer"}
-	urlHints    = []string{"://"}
-	sigHints    = []string{"signature", "sig="}
-	cephxHints  = []string{"AQ"}
-	jwtHints    = []string{"eyJ"}
-)
 
 var credentialPatterns = []pattern{
 	// CephX secrets anywhere, first, so no other pattern can take part of
 	// one: base64 of a 28-byte blob, always starting "AQ", whatever precedes.
-	{regexp.MustCompile(`AQ[A-Za-z0-9+/]{30,}={0,2}`), "[REDACTED]", cephxHints, true},
+	{regexp.MustCompile(`AQ[A-Za-z0-9+/]{30,}={0,2}`), "[REDACTED]", "AQ", hintExact},
 	// Authorization headers of any scheme (Basic, Bearer, Digest, AWS…), in
 	// any of the encodings authHeader opens.
-	{regexp.MustCompile(`(?i)` + authHeader + `(?:` + authScheme + authToken + `|` + authRest + `)`), "${1}${2}${3}[REDACTED]", authHints, false},
+	{regexp.MustCompile(`(?i)` + authHeader + `(?:` + authScheme + authToken + `|` + authRest + `)`), "${1}${2}${3}[REDACTED]", "authorization", hintFold},
 	// Bearer tokens in HTTP traces.
-	{regexp.MustCompile(`(?i)\b(bearer)\s+[A-Za-z0-9\-._~+/]{8,}=*`), "${1} [REDACTED]", bearerHints, false},
+	{regexp.MustCompile(`(?i)\b(bearer)\s+[A-Za-z0-9\-._~+/]{8,}=*`), "${1} [REDACTED]", "bearer", hintFold},
 	// JWTs anywhere.
-	{regexp.MustCompile(`eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*`), "[REDACTED]", jwtHints, true},
+	{regexp.MustCompile(`eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*`), "[REDACTED]", "eyJ", hintExact},
 	// Passwords in URLs ("scheme://user:pass@host", "redis://:pass@host"); a
 	// password may hold "/" and ":".
-	{regexp.MustCompile(`(?i)` + urlUserinfo + `[^\s@"']+@`), "${1}[REDACTED]@", urlHints, false},
+	{regexp.MustCompile(`(?i)` + urlUserinfo + `[^\s@"']+@`), "${1}[REDACTED]@", "://", hintExact},
 	// Request signatures: S3 presigned URLs (RGW's access log prints the
 	// whole query), Swift temp URLs, and Signature= in an AWS4 value.
-	{regexp.MustCompile(`(?i)` + nameBoundary + `(` + sigName + `=)[^\s"',;&]{4,}`), "${1}${2}[REDACTED]", sigHints, false},
+	{regexp.MustCompile(`(?i)` + nameBoundary + `(` + sigName + `=)[^\s"',;&]{4,}`), "${1}${2}[REDACTED]", "", hintSig},
 	// Quoted credential values, spaces included (JSON "x_secret": "…").
-	{regexp.MustCompile(`(?i)` + nameBoundary + `(` + credentialName + `)` + separator + `"(?:[^"\\]|\\.)*"`), `${1}${2}${3}"[REDACTED]"`, nameHints, false},
-	{regexp.MustCompile(`(?i)` + nameBoundary + `(` + credentialName + `)` + separator + `'[^']*'`), `${1}${2}${3}'[REDACTED]'`, nameHints, false},
+	{regexp.MustCompile(`(?i)` + nameBoundary + `(` + credentialName + `)` + separator + `"(?:[^"\\]|\\.)*"`), `${1}${2}${3}"[REDACTED]"`, "", hintCredName},
+	{regexp.MustCompile(`(?i)` + nameBoundary + `(` + credentialName + `)` + separator + `'[^']*'`), `${1}${2}${3}'[REDACTED]'`, "", hintCredName},
 	// Unquoted credential assignments ("db_password=x", "token: x").
-	{regexp.MustCompile(`(?i)` + nameBoundary + `(` + credentialName + `)` + separator + `[^\s"',;&]{4,}`), "${1}${2}${3}[REDACTED]", nameHints, false},
+	{regexp.MustCompile(`(?i)` + nameBoundary + `(` + credentialName + `)` + separator + `[^\s"',;&]{4,}`), "${1}${2}${3}[REDACTED]", "", hintCredName},
 	// Command-line flags ("--password xyz").
-	{regexp.MustCompile(`(?i)` + flagBoundary + `(?:"(?:[^"\\]|\\.)*"|'[^']*'|[^\s"',;&]+)`), "${1}${2}${3}[REDACTED]", nameHints, false},
+	{regexp.MustCompile(`(?i)` + flagBoundary + `(?:"(?:[^"\\]|\\.)*"|'[^']*'|[^\s"',;&]+)`), "${1}${2}${3}[REDACTED]", "", hintCredName},
 	// Keyring entries ("key = <base64>", `"osd_key": "<base64>"`).
-	{regexp.MustCompile(`(?i)` + nameBoundary + `(` + keyName + `)(["']?\s*[=:]\s*["']?)[A-Za-z0-9+/]{16,}={0,2}`), "${1}${2}${3}[REDACTED]", keyHints, false},
+	{regexp.MustCompile(`(?i)` + nameBoundary + `(` + keyName + `)(["']?\s*[=:]\s*["']?)[A-Za-z0-9+/]{16,}={0,2}`), "${1}${2}${3}[REDACTED]", "", hintKeyBase64},
 }
 
 // cutTailPatterns redact a credential cut short at the end of a truncated
 // line: the full patterns need the whole value, so a prefix of one would
 // otherwise ship. Each is anchored at the end of the line.
 var cutTailPatterns = []pattern{
-	{regexp.MustCompile(`AQ[A-Za-z0-9+/]*=*$`), "[REDACTED]", cephxHints, true},
-	{regexp.MustCompile(`eyJ[A-Za-z0-9_.\-]*$`), "[REDACTED]", jwtHints, true},
-	{regexp.MustCompile(`(?i)` + authHeader + authScheme + `?\S*$`), "${1}${2}${3}[REDACTED]", authHints, false},
-	{regexp.MustCompile(`(?i)\b(bearer|basic)\s+\S*$`), "${1} [REDACTED]", []string{"bearer", "basic"}, false},
-	{regexp.MustCompile(`(?i)` + urlUserinfo + `[^\s@"']*$`), "${1}[REDACTED]", urlHints, false},
-	{regexp.MustCompile(`(?i)` + nameBoundary + `(` + sigName + `=)[^\s"',;&]*$`), "${1}${2}[REDACTED]", sigHints, false},
-	{regexp.MustCompile(`(?i)` + nameBoundary + `(` + credentialName + `)` + separator + `[^\s"']*$`), "${1}${2}${3}[REDACTED]", nameHints, false},
-	{regexp.MustCompile(`(?i)` + nameBoundary + `(` + credentialName + `)` + separator + `(["'])[^"']*$`), "${1}${2}${3}${4}[REDACTED]", nameHints, false},
-	{regexp.MustCompile(`(?i)` + flagBoundary + `\S*$`), "${1}${2}${3}[REDACTED]", nameHints, false},
-	{regexp.MustCompile(`(?i)` + nameBoundary + `(` + keyName + `)(["']?\s*[=:]\s*["']?)[A-Za-z0-9+/]*=*$`), "${1}${2}${3}[REDACTED]", keyHints, false},
+	{regexp.MustCompile(`AQ[A-Za-z0-9+/]*=*$`), "[REDACTED]", "AQ", hintExact},
+	{regexp.MustCompile(`eyJ[A-Za-z0-9_.\-]*$`), "[REDACTED]", "eyJ", hintExact},
+	{regexp.MustCompile(`(?i)` + authHeader + authScheme + `?\S*$`), "${1}${2}${3}[REDACTED]", "authorization", hintFold},
+	{regexp.MustCompile(`(?i)\b(bearer|basic)\s+\S*$`), "${1} [REDACTED]", "", hintBearerBasic},
+	{regexp.MustCompile(`(?i)` + urlUserinfo + `[^\s@"']*$`), "${1}[REDACTED]", "://", hintExact},
+	{regexp.MustCompile(`(?i)` + nameBoundary + `(` + sigName + `=)[^\s"',;&]*$`), "${1}${2}[REDACTED]", "", hintSig},
+	{regexp.MustCompile(`(?i)` + nameBoundary + `(` + credentialName + `)` + separator + `[^\s"']*$`), "${1}${2}${3}[REDACTED]", "", hintCredName},
+	{regexp.MustCompile(`(?i)` + nameBoundary + `(` + credentialName + `)` + separator + `(["'])[^"']*$`), "${1}${2}${3}${4}[REDACTED]", "", hintCredName},
+	{regexp.MustCompile(`(?i)` + flagBoundary + `\S*$`), "${1}${2}${3}[REDACTED]", "", hintCredName},
+	{regexp.MustCompile(`(?i)` + nameBoundary + `(` + keyName + `)(["']?\s*[=:]\s*["']?)[A-Za-z0-9+/]*=*$`), "${1}${2}${3}[REDACTED]", "", hintKeyCutTail},
 }
 
 // Parts of the cut-head patterns: a quoted value, the partial token a cut
@@ -194,24 +196,200 @@ func RedactLogTail(text string, truncated bool, limit int) (string, bool) {
 	return trimCutHead(text[start:]), true
 }
 
+func isASCII(s string) bool {
+	for i := range len(s) {
+		if s[i] >= 0x80 {
+			return false
+		}
+	}
+	return true
+}
+
+// indexFoldASCII searches s[from:] for lowerNeedle (which must contain only
+// ASCII bytes, with letters already lowercase) without allocating.
+func indexFoldASCII(s string, from int, lowerNeedle string) int {
+	nLen := len(lowerNeedle)
+	limit := len(s) - nLen
+	if from > limit || nLen == 0 {
+		return -1
+	}
+	c0 := lowerNeedle[0]
+	alpha0 := c0 >= 'a' && c0 <= 'z'
+	for i := from; i <= limit; i++ {
+		b := s[i]
+		if alpha0 {
+			if b|0x20 != c0 {
+				continue
+			}
+		} else if b != c0 {
+			continue
+		}
+		if matchFoldASCIIAt(s, i, lowerNeedle) {
+			return i
+		}
+	}
+	return -1
+}
+
+func matchFoldASCIIAt(s string, offset int, lowerNeedle string) bool {
+	for j := 1; j < len(lowerNeedle); j++ {
+		nc := lowerNeedle[j]
+		sc := s[offset+j]
+		if nc >= 'a' && nc <= 'z' {
+			if sc|0x20 != nc {
+				return false
+			}
+		} else if sc != nc {
+			return false
+		}
+	}
+	return true
+}
+
+func containsFold(s, lower string, ascii bool, lowerNeedle string) bool {
+	if ascii {
+		return indexFoldASCII(s, 0, lowerNeedle) >= 0
+	}
+	return strings.Contains(lower, lowerNeedle)
+}
+
+func isBase64Char(b byte) bool {
+	return (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '+' || b == '/'
+}
+
+func isASCIISpace(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '\f'
+}
+
+// hasKeyAssignment reports whether s holds a keyring-style "key" assignment
+// (`key` + optional quote + optional space + `=`/`:` + optional space +
+// optional quote) followed by at least minBase64 consecutive base64 bytes.
+// When ascii is false, s must already be lowercased.
+func hasKeyAssignment(s string, minBase64 int, ascii bool) bool {
+	pos := 0
+	n := len(s)
+	for pos < n {
+		idx := findKey(s, pos, ascii)
+		if idx < 0 {
+			return false
+		}
+		if keyAssignmentMatchesAt(s, idx+3, minBase64) {
+			return true
+		}
+		pos = idx + 3
+	}
+	return false
+}
+
+func findKey(s string, pos int, ascii bool) int {
+	if ascii {
+		return indexFoldASCII(s, pos, "key")
+	}
+	j := strings.Index(s[pos:], "key")
+	if j < 0 {
+		return -1
+	}
+	return pos + j
+}
+
+func keyAssignmentMatchesAt(s string, p, minBase64 int) bool {
+	n := len(s)
+	if p < n && (s[p] == '"' || s[p] == '\'') {
+		p++
+	}
+	for p < n && isASCIISpace(s[p]) {
+		p++
+	}
+	if p >= n || (s[p] != '=' && s[p] != ':') {
+		return false
+	}
+	p++
+	for p < n && isASCIISpace(s[p]) {
+		p++
+	}
+	if p < n && (s[p] == '"' || s[p] == '\'') {
+		p++
+	}
+	if minBase64 == 0 {
+		return true
+	}
+	run := 0
+	for p < n && isBase64Char(s[p]) {
+		run++
+		p++
+		if run >= minBase64 {
+			return true
+		}
+	}
+	return false
+}
+
+func hasCredNameHint(s, lower string, ascii bool) bool {
+	if containsFold(s, lower, ascii, "pass") ||
+		containsFold(s, lower, ascii, "secret") ||
+		containsFold(s, lower, ascii, "token") {
+		return true
+	}
+	if !containsFold(s, lower, ascii, "key") {
+		return false
+	}
+	return containsFold(s, lower, ascii, "api") ||
+		containsFold(s, lower, ascii, "access") ||
+		containsFold(s, lower, ascii, "private") ||
+		containsFold(s, lower, ascii, "auth")
+}
+
 // apply runs the patterns whose hints the line holds. Replacements only
 // remove text and add "[REDACTED]", which holds no hint, so the hints of the
 // original line cover those of every intermediate one.
 func apply(patterns []pattern, line string) string {
-	lower := strings.ToLower(line)
+	ascii := isASCII(line)
+	var lower string
+	if !ascii {
+		// RE2 simple folding also treats long s as ASCII s, including
+		// inside a base64 token. ToLower alone leaves it unchanged.
+		lower = strings.ReplaceAll(strings.ToLower(line), "ſ", "s")
+	}
+	orig := line
+	credChecked, credHit := false, false
 	for _, p := range patterns {
-		haystack := lower
-		if p.exact {
-			haystack = line
+		if !patternHintMatches(p, orig, lower, ascii, &credChecked, &credHit) {
+			continue
 		}
-		for _, hint := range p.hints {
-			if strings.Contains(haystack, hint) {
-				line = p.re.ReplaceAllString(line, p.with)
-				break
-			}
-		}
+		line = p.re.ReplaceAllString(line, p.with)
 	}
 	return line
+}
+
+func patternHintMatches(p pattern, orig, lower string, ascii bool, credChecked, credHit *bool) bool {
+	switch p.kind {
+	case hintExact:
+		return strings.Contains(orig, p.hint)
+	case hintFold:
+		return containsFold(orig, lower, ascii, p.hint)
+	case hintSig:
+		return containsFold(orig, lower, ascii, "sig=") || containsFold(orig, lower, ascii, "signature=")
+	case hintBearerBasic:
+		return containsFold(orig, lower, ascii, "bearer") || containsFold(orig, lower, ascii, "basic")
+	case hintCredName:
+		if !*credChecked {
+			*credChecked = true
+			*credHit = hasCredNameHint(orig, lower, ascii)
+		}
+		return *credHit
+	case hintKeyBase64:
+		if ascii {
+			return hasKeyAssignment(orig, 16, true)
+		}
+		return hasKeyAssignment(lower, 16, false)
+	case hintKeyCutTail:
+		if ascii {
+			return hasKeyAssignment(orig, 0, true)
+		}
+		return hasKeyAssignment(lower, 0, false)
+	default:
+		return true
+	}
 }
 
 // RedactCredentials replaces every credential value in one log line.

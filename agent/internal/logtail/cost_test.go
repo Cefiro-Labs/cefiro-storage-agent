@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"math/rand/v2"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -83,11 +84,14 @@ func TestFinishedContainersAreReadUntilDrainedThenSkipped(t *testing.T) {
 	s.cfg.PollInterval = 10 * time.Second
 	now := time.Now()
 	s.clock = func() time.Time { return now }
+	var mu sync.Mutex
 	reads := map[string]int{}
 	shipped := map[string]bool{}
 	failed := map[string]bool{}
 	s.readLogs = func(_ context.Context, ns, pod, container string, wm watermark, _ int) ([]*pb.LogEntry, watermark, int, time.Time, error) {
 		key := ns + "/" + pod + "/" + container
+		mu.Lock()
+		defer mu.Unlock()
 		reads[container]++
 		if container == "init" && !failed[key] {
 			failed[key] = true

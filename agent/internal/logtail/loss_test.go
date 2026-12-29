@@ -420,9 +420,12 @@ func TestOutageGapIsCounted(t *testing.T) {
 		s.startedAt = started
 		now := firstSight
 		s.clock = func() time.Time { return now }
+		var sinceMu sync.Mutex
 		var since []time.Time
 		s.openLogs = func(_ context.Context, _, _ string, opts *corev1.PodLogOptions) (io.ReadCloser, error) {
+			sinceMu.Lock()
 			since = append(since, opts.SinceTime.Time)
+			sinceMu.Unlock()
 			return io.NopCloser(strings.NewReader("")), nil
 		}
 		s.tick(context.Background())

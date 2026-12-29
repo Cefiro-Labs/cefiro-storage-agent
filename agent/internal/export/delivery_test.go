@@ -133,8 +133,8 @@ func TestOfferingNeverWaitsOnADestination(t *testing.T) {
 		}
 	}
 	w.mu.Lock()
-	newest := w.queue[len(w.queue)-1].nanos
-	oldest := w.queue[0].nanos
+	newest := ringAt(&w.queue, w.queue.len()-1).nanos
+	oldest := ringAt(&w.queue, 0).nanos
 	w.mu.Unlock()
 	require.EqualValues(t, 1000, newest)
 	require.Greater(t, oldest, int64(0))
@@ -576,8 +576,8 @@ func TestAnApplyWithoutANameKeepsTheNameItHad(t *testing.T) {
 		w.mu.Lock()
 		defer w.mu.Unlock()
 		var out []string
-		for _, it := range w.queue {
-			out = append(out, it.label(telemetryexport.AgentLabel))
+		for i := range w.queue.len() {
+			out = append(out, ringAt(&w.queue, i).label(telemetryexport.AgentLabel))
 		}
 		return out
 	}

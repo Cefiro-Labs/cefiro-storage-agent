@@ -159,19 +159,36 @@ func (p *OperatorInstallProbe) startRefreshLocked(ctx context.Context) chan stru
 	return done
 }
 
-// review runs the access reviews without holding the mutex. One definite
-// denial is enough; errors alone mean "unknown", which must not be reported
-// as missing.
+// review runs the access reviews concurrently without holding the mutex. One
+// definite denial is enough; errors alone mean "unknown", which must not be
+// reported as missing.
 func (p *OperatorInstallProbe) review(parent context.Context) (missing bool, denied []string, probeErr error) {
 	ctx, cancel := context.WithTimeout(parent, operatorInstallProbeTimeout)
 	defer cancel()
-	for _, perm := range operatorInstallPermissions {
-		ok, _, err := allowed(ctx, p.client, authorizationv1.ResourceAttributes{Verb: perm.verb, Group: perm.group, Resource: perm.resource})
-		if err != nil {
-			probeErr = err
+	type reviewResult struct {
+		ok  bool
+		err error
+	}
+	results := make([]reviewResult, len(operatorInstallPermissions))
+	var wg sync.WaitGroup
+	wg.Add(len(operatorInstallPermissions))
+	for i, perm := range operatorInstallPermissions {
+		go func(idx int, perm operatorInstallPermission) {
+			defer wg.Done()
+			ok, _, err := allowed(ctx, p.client, authorizationv1.ResourceAttributes{
+				Verb: perm.verb, Group: perm.group, Resource: perm.resource,
+			})
+			results[idx] = reviewResult{ok: ok, err: err}
+		}(i, perm)
+	}
+	wg.Wait()
+	for i, perm := range operatorInstallPermissions {
+		r := results[i]
+		if r.err != nil {
+			probeErr = r.err
 			continue
 		}
-		if !ok {
+		if !r.ok {
 			denied = append(denied, perm.verb+" "+perm.resource)
 		}
 	}

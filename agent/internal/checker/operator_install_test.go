@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -13,9 +14,9 @@ import (
 )
 
 // probeClient answers every review through decide and counts the reviews.
-func probeClient(calls *int, decide func(attrs *authorizationv1.ResourceAttributes) (bool, error)) *fake.Clientset {
+func probeClient(calls *atomic.Int32, decide func(attrs *authorizationv1.ResourceAttributes) (bool, error)) *fake.Clientset {
 	return ssarClient(func(review *authorizationv1.SelfSubjectAccessReview) error {
-		*calls++
+		calls.Add(1)
 		allowed, err := decide(review.Spec.ResourceAttributes)
 		review.Status.Allowed = allowed
 		return err
@@ -23,16 +24,16 @@ func probeClient(calls *int, decide func(attrs *authorizationv1.ResourceAttribut
 }
 
 func TestOperatorInstallProbeAllowed(t *testing.T) {
-	calls := 0
+	var calls atomic.Int32
 	probe := NewOperatorInstallProbe(slog.Default(), probeClient(&calls, func(*authorizationv1.ResourceAttributes) (bool, error) { return true, nil }))
 	require.False(t, probe.OperatorInstallRBACMissing(context.Background()))
-	require.Equal(t, len(operatorInstallPermissions), calls)
+	require.EqualValues(t, len(operatorInstallPermissions), calls.Load())
 }
 
 func TestOperatorInstallProbeAnyDenialReportsMissing(t *testing.T) {
 	for _, perm := range operatorInstallPermissions {
 		t.Run(perm.verb+"/"+perm.resource, func(t *testing.T) {
-			calls := 0
+			var calls atomic.Int32
 			probe := NewOperatorInstallProbe(slog.Default(), probeClient(&calls, func(a *authorizationv1.ResourceAttributes) (bool, error) {
 				return a.Verb != perm.verb || a.Resource != perm.resource || a.Group != perm.group, nil
 			}))
@@ -42,7 +43,7 @@ func TestOperatorInstallProbeAnyDenialReportsMissing(t *testing.T) {
 }
 
 func TestOperatorInstallProbeErrorIsUnknownNotDenied(t *testing.T) {
-	calls := 0
+	var calls atomic.Int32
 	probe := NewOperatorInstallProbe(slog.Default(), probeClient(&calls, func(*authorizationv1.ResourceAttributes) (bool, error) {
 		return false, errors.New("apiserver unreachable")
 	}))
@@ -50,7 +51,7 @@ func TestOperatorInstallProbeErrorIsUnknownNotDenied(t *testing.T) {
 }
 
 func TestOperatorInstallProbeDenialWinsOverPartialErrors(t *testing.T) {
-	calls := 0
+	var calls atomic.Int32
 	probe := NewOperatorInstallProbe(slog.Default(), probeClient(&calls, func(a *authorizationv1.ResourceAttributes) (bool, error) {
 		if a.Resource == "customresourcedefinitions" {
 			return false, nil
@@ -61,24 +62,24 @@ func TestOperatorInstallProbeDenialWinsOverPartialErrors(t *testing.T) {
 }
 
 func TestOperatorInstallProbeCachesAndRechecksWhenStale(t *testing.T) {
-	calls := 0
-	allowed := false
-	probe := NewOperatorInstallProbe(slog.Default(), probeClient(&calls, func(*authorizationv1.ResourceAttributes) (bool, error) { return allowed, nil }))
+	var calls atomic.Int32
+	var allowed atomic.Bool
+	probe := NewOperatorInstallProbe(slog.Default(), probeClient(&calls, func(*authorizationv1.ResourceAttributes) (bool, error) { return allowed.Load(), nil }))
 	now := time.Unix(1000, 0)
 	probe.now = func() time.Time { return now }
 
 	probe.Warm(context.Background())
 	waitForRefresh(probe)
-	first := calls
+	first := calls.Load()
 	require.True(t, probe.OperatorInstallRBACMissing(context.Background()))
-	require.Equal(t, first, calls, "a fresh answer is served from cache")
+	require.Equal(t, first, calls.Load(), "a fresh answer is served from cache")
 
-	allowed = true // chart upgraded with rbac.operatorInstall.enabled=true
+	allowed.Store(true) // chart upgraded with rbac.operatorInstall.enabled=true
 	now = now.Add(operatorInstallProbeTTL + time.Second)
 	require.True(t, probe.OperatorInstallRBACMissing(context.Background()), "the stale answer is served while it is refreshed")
 	waitForRefresh(probe)
 	require.False(t, probe.OperatorInstallRBACMissing(context.Background()))
-	require.Greater(t, calls, first)
+	require.Greater(t, calls.Load(), first)
 }
 
 // waitForRefresh waits for the refresh in flight, if any.
@@ -92,10 +93,11 @@ func waitForRefresh(p *OperatorInstallProbe) {
 }
 
 func TestOperatorInstallProbeRetriesUnknownSooner(t *testing.T) {
-	calls := 0
-	fail := true
+	var calls atomic.Int32
+	var fail atomic.Bool
+	fail.Store(true)
 	probe := NewOperatorInstallProbe(slog.Default(), probeClient(&calls, func(*authorizationv1.ResourceAttributes) (bool, error) {
-		if fail {
+		if fail.Load() {
 			return false, errors.New("unreachable")
 		}
 		return false, nil
@@ -103,7 +105,7 @@ func TestOperatorInstallProbeRetriesUnknownSooner(t *testing.T) {
 	now := time.Unix(1000, 0)
 	probe.now = func() time.Time { return now }
 	require.False(t, probe.OperatorInstallRBACMissing(context.Background()))
-	fail = false
+	fail.Store(false)
 	now = now.Add(operatorInstallProbeErrorTTL + time.Second)
 	require.False(t, probe.OperatorInstallRBACMissing(context.Background()), "the stale answer is served while it is refreshed")
 	waitForRefresh(probe)

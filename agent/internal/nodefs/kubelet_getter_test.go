@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"sync"
 	"testing"
 
 	pb "github.com/Cefiro-Labs/cefiro-storage-agent/protocol/api/v1"
@@ -36,13 +37,16 @@ func summaries(t testing.TB, fetch func(ctx context.Context, node string) ([]byt
 }
 
 type recordingGetter struct {
+	mu    sync.Mutex
 	nodes []*corev1.Node
 	paths []string
 }
 
 func (g *recordingGetter) Get(_ context.Context, node *corev1.Node, path string) ([]byte, error) {
+	g.mu.Lock()
 	g.nodes = append(g.nodes, node)
 	g.paths = append(g.paths, path)
+	g.mu.Unlock()
 	return []byte(`{"node":{"fs":{"availableBytes":5,"capacityBytes":10}}}`), nil
 }
 

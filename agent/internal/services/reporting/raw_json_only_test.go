@@ -88,10 +88,16 @@ func TestConvertersOmitStructOnlyWhenNegotiated(t *testing.T) {
 		for _, change := range allChanges(p.raw) {
 			require.Nil(t, change.Data, "%s: raw_json only omits the Struct", name)
 		}
-		// Apart from the Struct the two sets are the same message.
+		// Apart from the Struct (and JSON key order when raw_json-only keeps
+		// the verbatim Ceph JSON bytes) the two sets carry identical documents.
 		stripped := proto.Clone(p.both).(*v1.ChangeSet)
-		for _, change := range allChanges(stripped) {
-			change.Data = nil
+		strippedChanges, rawChanges := allChanges(stripped), allChanges(p.raw)
+		require.Len(t, rawChanges, len(strippedChanges), name)
+		for i := range strippedChanges {
+			require.JSONEq(t, string(strippedChanges[i].RawJson), string(rawChanges[i].RawJson), name)
+			require.Equal(t, resourcewire.Data(strippedChanges[i]), resourcewire.Data(rawChanges[i]), name)
+			strippedChanges[i].Data = nil
+			strippedChanges[i].RawJson = rawChanges[i].RawJson
 		}
 		stripped.Metadata, p.raw.Metadata = nil, nil // scan time is taken per build
 		require.True(t, proto.Equal(stripped, p.raw), name)

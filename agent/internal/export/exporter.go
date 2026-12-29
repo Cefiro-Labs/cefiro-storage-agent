@@ -207,7 +207,7 @@ type worker struct {
 	done        chan struct{}
 
 	mu          sync.Mutex
-	queue       []item
+	queue       itemRing
 	queuedBytes int
 	queuedUnits int
 	offered     bool
@@ -235,6 +235,91 @@ func (w *worker) units(it item) int {
 	return 1
 }
 
+// itemRing is a bounded circular ring buffer for queued export items. It grows
+// geometrically up to telemetryexport.QueueItems and wraps in place without
+// reallocating or shifting during prolonged destination outages, zero-clearing
+// popped slots so referenced slices and strings remain collectible by the GC.
+type itemRing struct {
+	buf   []item
+	head  int
+	count int
+}
+
+func (r *itemRing) len() int { return r.count }
+
+func (r *itemRing) grow(need int) {
+	if need > telemetryexport.QueueItems {
+		need = telemetryexport.QueueItems
+	}
+	if need <= len(r.buf) {
+		return
+	}
+	newCap := len(r.buf) * 2
+	if newCap < 64 {
+		newCap = 64
+	}
+	for newCap < need {
+		newCap *= 2
+	}
+	if newCap > telemetryexport.QueueItems {
+		newCap = telemetryexport.QueueItems
+	}
+	next := make([]item, newCap)
+	if r.count > 0 {
+		first := min(r.count, len(r.buf)-r.head)
+		copy(next, r.buf[r.head:r.head+first])
+		copy(next[first:], r.buf[:r.count-first])
+	}
+	r.buf = next
+	r.head = 0
+}
+
+func (r *itemRing) push(it item) {
+	if r.count == len(r.buf) {
+		r.grow(r.count + 1)
+	}
+	r.buf[(r.head+r.count)%len(r.buf)] = it
+	r.count++
+}
+
+func (r *itemRing) pop() item {
+	it := r.buf[r.head]
+	r.buf[r.head] = item{}
+	r.head++
+	if r.head == len(r.buf) {
+		r.head = 0
+	}
+	r.count--
+	if r.count == 0 {
+		r.head = 0
+	}
+	return it
+}
+
+func (r *itemRing) take(maxN int) []item {
+	n := min(r.count, maxN)
+	if n == 0 {
+		return nil
+	}
+	batch := make([]item, n)
+	first := min(n, len(r.buf)-r.head)
+	copy(batch, r.buf[r.head:r.head+first])
+	clear(r.buf[r.head : r.head+first])
+	if second := n - first; second > 0 {
+		copy(batch[first:], r.buf[:second])
+		clear(r.buf[:second])
+	}
+	r.head = (r.head + n) % len(r.buf)
+	r.count -= n
+	if r.count == 0 {
+		r.head = 0
+		if len(r.buf) > 64 {
+			r.buf = nil
+		}
+	}
+	return batch
+}
+
 // enqueue appends items and, over the queue's bounds, drops the oldest (criterion 32). It holds the lock only for
 // the append.
 func (w *worker) enqueue(items []item) {
@@ -244,20 +329,25 @@ func (w *worker) enqueue(items []item) {
 	dropped := 0
 	w.mu.Lock()
 	w.offered = true
+	w.queue.grow(w.queue.count + len(items))
 	for _, it := range items {
-		w.queue = append(w.queue, it)
+		if w.queue.count == telemetryexport.QueueItems {
+			old := w.queue.pop()
+			dropped += w.units(old)
+			w.queuedBytes -= old.size
+		}
+		w.queue.push(it)
 		w.queuedBytes += it.size
 		w.queuedUnits += w.units(it)
-	}
-	for len(w.queue) > telemetryexport.QueueItems || (w.queuedBytes > telemetryexport.QueueBytes && len(w.queue) > 1) {
-		dropped += w.units(w.queue[0])
-		w.queuedBytes -= w.queue[0].size
-		w.queue[0] = item{}
-		w.queue = w.queue[1:]
+		for w.queuedBytes > telemetryexport.QueueBytes && w.queue.count > 1 {
+			old := w.queue.pop()
+			dropped += w.units(old)
+			w.queuedBytes -= old.size
+		}
 	}
 	w.queuedUnits -= dropped
 	w.dropped += int64(dropped)
-	full := len(w.queue) >= w.d.Delivery.MaxItems
+	full := w.queue.count >= w.d.Delivery.MaxItems
 	w.mu.Unlock()
 	if dropped > 0 {
 		w.countDrops(telemetryexport.DropQueueFull, dropped, "Telemetry export queue full, dropped its oldest items")
@@ -279,20 +369,10 @@ func (w *worker) countDrops(reason string, n int, msg string) {
 func (w *worker) take() []item {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	n := min(len(w.queue), w.d.Delivery.MaxItems)
-	if n == 0 {
-		return nil
-	}
-	batch := make([]item, n)
-	copy(batch, w.queue[:n])
-	for i := 0; i < n; i++ {
-		w.queuedBytes -= w.queue[i].size
-		w.queuedUnits -= w.units(w.queue[i])
-		w.queue[i] = item{}
-	}
-	w.queue = w.queue[n:]
-	if len(w.queue) == 0 {
-		w.queue = nil
+	batch := w.queue.take(w.d.Delivery.MaxItems)
+	for _, it := range batch {
+		w.queuedBytes -= it.size
+		w.queuedUnits -= w.units(it)
 	}
 	return batch
 }
@@ -344,7 +424,7 @@ func (w *worker) drain() bool {
 func (w *worker) queued() int {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	return len(w.queue)
+	return w.queue.len()
 }
 
 // deliver sends one batch until it is accepted, refused for good or too old (criterion 32). It answers false when

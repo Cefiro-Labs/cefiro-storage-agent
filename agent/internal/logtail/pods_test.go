@@ -64,9 +64,12 @@ func TestTickMakesNoListAfterSync(t *testing.T) {
 	s := newTestService(t, kube, &fakeAgentCommandClient{})
 	now := time.Now()
 	s.clock = func() time.Time { return now }
+	var readMu sync.Mutex
 	read := map[string]int{}
 	s.readLogs = func(_ context.Context, _, pod, _ string, wm watermark, _ int) ([]*pb.LogEntry, watermark, int, time.Time, error) {
+		readMu.Lock()
 		read[pod]++
+		readMu.Unlock()
 		return nil, wm, 0, time.Time{}, nil
 	}
 	tick := func() {

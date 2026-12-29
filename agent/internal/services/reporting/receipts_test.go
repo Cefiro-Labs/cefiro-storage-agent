@@ -222,3 +222,47 @@ func TestDisconnectedHealthStillPublishesReceiptState(t *testing.T) {
 	require.True(t, ok, "disconnected service did not expose the awaited receipt")
 	require.EqualValues(t, since.Unix(), value)
 }
+
+func TestSendWithReceipt_PanicDoesNotLeakReceipt(t *testing.T) {
+	qp := testQueueProcessor(4)
+	cs := &v1.ChangeSet{Metadata: &v1.ChangeMetadata{MessageId: "panic-send", ScanType: "rados:full"}}
+	require.Panics(t, func() {
+		_ = qp.sendWithReceipt(context.Background(), cs, receiptSender(func(context.Context, *v1.ChangeSet) error {
+			panic("boom in send")
+		}))
+	})
+	require.True(t, qp.receiptHealthy(), "panicking sendWithReceipt must unregister its receipt")
+	require.Nil(t, qp.awaitingSince.Load())
+	qp.receiptMu.Lock()
+	defer qp.receiptMu.Unlock()
+	require.Empty(t, qp.receipts)
+}
+
+func TestHandleResponse_UpdatesLastAckBeforePublishingState(t *testing.T) {
+	collector, g := metricstest.New(t)
+	qp := testQueueProcessor(4)
+	qp.metrics = collector
+	cs := &v1.ChangeSet{Metadata: &v1.ChangeMetadata{MessageId: "ack-order", ScanType: "rados:full"}}
+	id, _ := qp.registerReceipt(cs)
+
+	qp.handleResponse(&v1.ChangeResponse{Status: agentwire.StatusAck, MessageId: id})
+
+	ackMetric, ok := g.Gauge("cefiro_storage_agent_reporting_state", "state", "last_ack_unix_seconds")
+	require.True(t, ok)
+	require.Greater(t, ackMetric, float64(0), "last_ack_unix_seconds must be updated before RecordReportState runs")
+	require.Nil(t, qp.awaitingSince.Load())
+}
+
+func TestPipelinedReceiptsNewerACKCannotHideAStalledReport(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		qp := testQueueProcessor(maxInFlightReports)
+		old, pending := qp.registerReceipt(&v1.ChangeSet{})
+		time.Sleep(receiptStallLimit + time.Second)
+		newer, _ := qp.registerReceipt(&v1.ChangeSet{})
+		qp.handleResponse(&v1.ChangeResponse{Status: agentwire.StatusAck, MessageId: newer})
+		require.False(t, qp.receiptHealthy())
+		require.Equal(t, pending.started, *qp.awaitingSince.Load())
+		qp.handleResponse(&v1.ChangeResponse{Status: agentwire.StatusAck, MessageId: old})
+		require.True(t, qp.receiptHealthy())
+	})
+}

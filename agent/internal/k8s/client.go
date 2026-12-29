@@ -18,7 +18,7 @@ import (
 // spent ~22s / ~69s purely in the client limiter before any apiserver latency.
 const (
 	clientQPS   = 50
-	clientBurst = 100
+	clientBurst = 150
 )
 
 // GetK8sRestConfig obtains the Kubernetes REST configuration. The agent runs

@@ -9,6 +9,8 @@ import (
 	"net/http"
 	neturl "net/url"
 	"slices"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Cefiro-Labs/cefiro-storage-agent/agent/internal/config"
@@ -166,6 +168,11 @@ func (c *Checker) checkAPIConnectivity(ctx context.Context) error {
 	return nil
 }
 
+// rbacCheckWorkers bounds concurrent SelfSubjectAccessReview POSTs during
+// startup pre-flight so 100+ reviews finish in a handful of round trips
+// without saturating the API server.
+const rbacCheckWorkers = 20
+
 // checkRbacPermissions reviews the access the agent's components declared
 // (New). The components derive it from what they list and watch, so a
 // ClusterRole trimmed below what discovery reads fails here instead of
@@ -181,27 +188,39 @@ func (c *Checker) checkRbacPermissions(ctx context.Context) error {
 		return checkFailed("rbac_permission", errors.New("kubernetes rbac check failed: no Kubernetes access declared to review"))
 	}
 
+	results := c.reviewAll(ctx, access)
+
 	// Optional denials, by what they cost ("" is the full scan's kinds).
 	optionalDenied := map[string][]string{}
 	denials := 0
-	for _, p := range access {
-		err := c.checkAccess(ctx, p)
+	var canceledErr error
+	for i, p := range access {
+		err := results[i]
 		if err == nil {
 			continue
 		}
-		// Only a review that answered "denied" is an RBAC failure. A review
-		// that could not be performed is a Kubernetes API failure, classified
-		// by its cause (a 503 retries, a 403 stops).
-		var denied *permissionDeniedError
-		if !errors.As(err, &denied) {
-			return checkFailed("rbac_permission", fmt.Errorf("kubernetes rbac check failed: %w", err))
-		}
-		if p.Optional {
+		if isOptionalDenial(p, err) {
 			optionalDenied[p.Degrades] = append(optionalDenied[p.Degrades], accessString(p))
 			denials++
 			continue
 		}
+		// Prefer a real denial or API error over a synthetic cancellation
+		// triggered when another worker already hit a fatal review error.
+		if errors.Is(err, context.Canceled) && !errors.Is(ctx.Err(), context.Canceled) {
+			if canceledErr == nil {
+				canceledErr = err
+			}
+			continue
+		}
 		return checkFailed("rbac_permission", fmt.Errorf("kubernetes rbac check failed: %w", err))
+	}
+	// Parent cancellation can stop workers before they claim a review.
+	// Its untouched result slot is indistinguishable from an allowed review.
+	if err := ctx.Err(); err != nil {
+		return checkFailed("rbac_permission", fmt.Errorf("kubernetes rbac check failed: %w", err))
+	}
+	if canceledErr != nil {
+		return checkFailed("rbac_permission", fmt.Errorf("kubernetes rbac check failed: %w", canceledErr))
 	}
 
 	for _, degrades := range slices.Sorted(maps.Keys(optionalDenied)) {
@@ -213,6 +232,50 @@ func (c *Checker) checkRbacPermissions(ctx context.Context) error {
 	}
 	c.logger.Info("Kubernetes RBAC check: PASSED", "reviews", len(access), "optional_denied", denials)
 	return nil
+}
+
+// reviewAll runs the declared access reviews with bounded concurrency and
+// returns results aligned with access so callers process errors and warnings
+// deterministically.
+func (c *Checker) reviewAll(ctx context.Context, access []kube.Access) []error {
+	results := make([]error, len(access))
+	checkCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	var next atomic.Int64
+	workers := min(rbacCheckWorkers, len(access))
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for range workers {
+		go func() {
+			defer wg.Done()
+			for {
+				if checkCtx.Err() != nil {
+					return
+				}
+				i := int(next.Add(1) - 1)
+				if i >= len(access) {
+					return
+				}
+				err := c.checkAccess(checkCtx, access[i])
+				results[i] = err
+				if err != nil && !isOptionalDenial(access[i], err) {
+					cancel()
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	return results
+}
+
+func isOptionalDenial(p kube.Access, err error) bool {
+	if !p.Optional {
+		return false
+	}
+	var denied *permissionDeniedError
+	return errors.As(err, &denied)
 }
 
 // mergeAccess drops repeated access, keeping the declaration order; access

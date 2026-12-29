@@ -9,6 +9,8 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -441,6 +443,29 @@ func eventTimestamp(obj map[string]interface{}) time.Time {
 	return time.Time{}
 }
 
+// eventScanWorkers bounds concurrent per-namespace Event listings during one
+// scanEvents cycle so clusters with 100+ tenant namespaces finish within a few
+// apiserver round trips instead of N serial RTTs.
+const eventScanWorkers = 16
+
+// eventNamespaceTask is one namespace's read-only input to a scan worker.
+type eventNamespaceTask struct {
+	namespace string
+	allowed   map[string]string
+	previous  map[string]time.Time
+}
+
+// namespaceEventScan is the result of paging and ranking one namespace's
+// events without touching shared discoverer state.
+type namespaceEventScan struct {
+	namespace string
+	listed    int
+	matched   int
+	retained  map[string]time.Time
+	sorted    []rankedEvent
+	err       error
+}
+
 // scanEvents replays retained Kubernetes events, prioritizing the least recently
 // delivered ones. Enqueuing locally is not a persistence ACK. Repeated delivery
 // lets later scans recover downstream drops while the API upserts by identity.
@@ -480,11 +505,19 @@ func (d *EventBasedCephDiscoverer) scanEvents(ctx context.Context) {
 	// loop above already covers it; with nothing of ours recorded there,
 	// "default" is simply not scanned.
 
-	batch := newEventBatch()
+	tasks := make([]eventNamespaceTask, 0, len(scope))
 	for ns, allowed := range scope {
-		if !d.scanNamespaceEvents(ctx, ns, allowed, batch) {
-			return
-		}
+		tasks = append(tasks, eventNamespaceTask{
+			namespace: ns,
+			allowed:   allowed,
+			previous:  d.eventDelivery[ns],
+		})
+	}
+	slices.SortFunc(tasks, func(a, b eventNamespaceTask) int { return strings.Compare(a.namespace, b.namespace) })
+
+	batch := newEventBatch()
+	if !d.scanEventNamespaces(ctx, tasks, batch) {
+		return
 	}
 	d.flushEventChanges(ctx, batch)
 
@@ -494,6 +527,121 @@ func (d *EventBasedCephDiscoverer) scanEvents(ctx context.Context) {
 			delete(d.eventDelivery, ns)
 		}
 	}
+}
+
+type eventScanPool struct {
+	d       *EventBasedCephDiscoverer
+	parent  context.Context
+	scanCtx context.Context
+	cancel  context.CancelFunc
+	tasks   []eventNamespaceTask
+	batch   *eventBatch
+	next    atomic.Int64
+	mu      sync.Mutex
+	stopped bool
+}
+
+func (d *EventBasedCephDiscoverer) scanEventNamespaces(ctx context.Context, tasks []eventNamespaceTask, batch *eventBatch) bool {
+	scanCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	pool := &eventScanPool{d: d, parent: ctx, scanCtx: scanCtx, cancel: cancel, tasks: tasks, batch: batch}
+	workers := min(eventScanWorkers, len(tasks))
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for range workers {
+		go func() {
+			defer wg.Done()
+			background.Recover(d.logger, "discover", "event_scan", pool.runWorker)
+		}()
+	}
+	wg.Wait()
+	return !pool.stopped
+}
+
+func (p *eventScanPool) runWorker() {
+	for {
+		if p.scanCtx.Err() != nil {
+			return
+		}
+		i := int(p.next.Add(1) - 1)
+		if i >= len(p.tasks) {
+			return
+		}
+		res := p.d.collectNamespaceEvents(p.scanCtx, p.tasks[i])
+		if res.err != nil {
+			if p.scanCtx.Err() != nil && errors.Is(res.err, context.Canceled) {
+				return
+			}
+			p.d.logger.Warn("failed to list kubernetes events", "namespace", res.namespace, "error", res.err)
+			continue
+		}
+		if !p.merge(res) {
+			return
+		}
+	}
+}
+
+func (p *eventScanPool) merge(res namespaceEventScan) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.stopped {
+		return false
+	}
+	if !p.d.applyNamespaceEvents(p.parent, res, p.batch) {
+		p.stopped = true
+		p.cancel()
+		return false
+	}
+	return true
+}
+
+func (d *EventBasedCephDiscoverer) collectNamespaceEvents(ctx context.Context, task eventNamespaceTask) namespaceEventScan {
+	res := namespaceEventScan{
+		namespace: task.namespace,
+		retained:  map[string]time.Time{},
+	}
+	kept := &rankedEvents{}
+	res.err = d.forEachResourcePage(ctx, nil, eventGVK, kube.ListOptions{Namespace: task.namespace}, func(page *unstructured.UnstructuredList) error {
+		for i := range page.Items {
+			res.listed++
+			obj := page.Items[i]
+			if task.allowed != nil && !isStorageEvent(obj.Object, task.allowed) {
+				continue
+			}
+			key := eventDeliveryKey(obj)
+			res.retained[key] = task.previous[key]
+			kept.offer(rankedEvent{obj: obj, key: key, delivered: task.previous[key], at: eventTimestamp(obj.Object), seq: res.matched}, eventScanLimit)
+			res.matched++
+		}
+		return nil
+	})
+	if res.err == nil && res.listed > 0 {
+		res.sorted = kept.sorted()
+	}
+	return res
+}
+
+func (d *EventBasedCephDiscoverer) applyNamespaceEvents(ctx context.Context, res namespaceEventScan, batch *eventBatch) bool {
+	if res.listed == 0 {
+		// A successful, empty list: every retained event expired. A failed list
+		// keeps the previous history instead.
+		delete(d.eventDelivery, res.namespace)
+		return true
+	}
+	if d.eventDelivery == nil {
+		d.eventDelivery = make(map[string]map[string]time.Time)
+	}
+	d.eventDelivery[res.namespace] = res.retained
+	if res.matched > eventScanLimit {
+		d.logger.Warn("kubernetes event list hit the scan cap; the most recently delivered events, then the newest, wait for a later cycle",
+			"namespace", res.namespace, "cap", eventScanLimit, "deferred", res.matched-eventScanLimit)
+	}
+	for _, event := range res.sorted {
+		batch.pending = append(batch.pending, pendingDeliveryStamp{retained: res.retained, key: event.key})
+		batch.changes = append(batch.changes, EventResourceChange(event.obj))
+	}
+	return len(batch.changes) < eventBatchSize || d.flushEventChanges(ctx, batch)
 }
 
 // eventBatch is the event ChangeSet being assembled, with the delivery stamps
@@ -512,50 +660,6 @@ type pendingDeliveryStamp struct {
 
 func newEventBatch() *eventBatch {
 	return &eventBatch{changes: make([]core.ResourceChange, 0, eventBatchSize)}
-}
-
-func (d *EventBasedCephDiscoverer) scanNamespaceEvents(ctx context.Context, namespace string, allowed map[string]string, batch *eventBatch) bool {
-	previous := d.eventDelivery[namespace]
-	retained := map[string]time.Time{}
-	kept := &rankedEvents{}
-	listed, matched := 0, 0
-	err := d.forEachResourcePage(ctx, nil, eventGVK, kube.ListOptions{Namespace: namespace}, func(page *unstructured.UnstructuredList) error {
-		for i := range page.Items {
-			listed++
-			obj := page.Items[i]
-			if allowed != nil && !isStorageEvent(obj.Object, allowed) {
-				continue
-			}
-			key := eventDeliveryKey(obj)
-			retained[key] = previous[key]
-			kept.offer(rankedEvent{obj: obj, key: key, delivered: previous[key], at: eventTimestamp(obj.Object), seq: matched}, eventScanLimit)
-			matched++
-		}
-		return nil
-	})
-	if err != nil {
-		d.logger.Warn("failed to list kubernetes events", "namespace", namespace, "error", err)
-		return true
-	}
-	if listed == 0 {
-		// A successful, empty list: every retained event expired. A failed list
-		// (above) keeps the previous history instead.
-		delete(d.eventDelivery, namespace)
-		return true
-	}
-	if d.eventDelivery == nil {
-		d.eventDelivery = make(map[string]map[string]time.Time)
-	}
-	d.eventDelivery[namespace] = retained
-	if matched > eventScanLimit {
-		d.logger.Warn("kubernetes event list hit the scan cap; the most recently delivered events, then the newest, wait for a later cycle",
-			"namespace", namespace, "cap", eventScanLimit, "deferred", matched-eventScanLimit)
-	}
-	for _, event := range kept.sorted() {
-		batch.pending = append(batch.pending, pendingDeliveryStamp{retained: retained, key: event.key})
-		batch.changes = append(batch.changes, EventResourceChange(event.obj))
-	}
-	return len(batch.changes) < eventBatchSize || d.flushEventChanges(ctx, batch)
 }
 
 // rankedEvent is one listed event and its rank in the scan: least recently

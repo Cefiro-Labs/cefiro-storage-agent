@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -219,9 +220,12 @@ func TestService_tick_PendingPods(t *testing.T) {
 	scheduling := newPod("rook-ceph-mon-a", nil)
 	crashing := newPod("rook-ceph-osd-0", []corev1.ContainerStatus{{Name: "activate"}})
 
+	var mu sync.Mutex
 	var read []string
 	readLogs := func(_ context.Context, ns, pod, container string, wm watermark, _ int) ([]*pb.LogEntry, watermark, int, time.Time, error) {
+		mu.Lock()
 		read = append(read, ns+"/"+pod+"/"+container)
+		mu.Unlock()
 		return nil, wm, 0, time.Time{}, nil
 	}
 
@@ -240,9 +244,9 @@ func TestService_tick_PendingPods(t *testing.T) {
 
 func TestService_tick_BudgetExhausted(t *testing.T) {
 
-	calls := 0
+	var calls atomic.Int32
 	readLogs := func(context.Context, string, string, string, watermark, int) ([]*pb.LogEntry, watermark, int, time.Time, error) {
-		calls++
+		calls.Add(1)
 		// Consume the whole budget without producing entries (no ship path).
 		return nil, watermark{ts: time.Now()}, 100, time.Time{}, nil
 	}
@@ -259,8 +263,8 @@ func TestService_tick_BudgetExhausted(t *testing.T) {
 	t.Cleanup(s.pods.stop)
 	s.readLogs = readLogs
 	s.tick(context.Background())
-	if calls != 1 {
-		t.Fatalf("expected budget gate to skip second container, calls=%d", calls)
+	if calls.Load() != 1 {
+		t.Fatalf("expected budget gate to skip second container, calls=%d", calls.Load())
 	}
 }
 

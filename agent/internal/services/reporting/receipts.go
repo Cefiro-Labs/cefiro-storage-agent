@@ -35,6 +35,7 @@ func (e *rejectedError) Unwrap() error { return errReportRejected }
 
 type pendingReceipt struct {
 	done     chan struct{}
+	started  time.Time
 	rejected string
 }
 
@@ -71,18 +72,38 @@ func (qp *QueueProcessor) handleResponse(r *v1.ChangeResponse) {
 		if receipt.rejected == "" {
 			receipt.rejected = "no reason given"
 		}
+		qp.updateAwaitingSinceLocked()
 		close(receipt.done)
 		return
 	}
 	// Only a persistence ACK proves the API is storing reports: a policy
 	// refusal stored nothing, so it must not refresh the last ACK.
+	now := time.Now()
 	if r.Status == agentwire.StatusAck {
-		qp.lastAck.Store(time.Now().UnixNano())
+		qp.lastAck.Store(now.UnixNano())
 	}
+	qp.updateAwaitingSinceLocked()
 	close(receipt.done)
 }
 
-func (qp *QueueProcessor) sendWithReceipt(ctx context.Context, cs *v1.ChangeSet, sender ChangeSetSender) error {
+// Track the oldest outstanding receipt even if newer reports have been
+// acknowledged. Caller holds receiptMu.
+func (qp *QueueProcessor) updateAwaitingSinceLocked() {
+	var oldest time.Time
+	for _, r := range qp.receipts {
+		if oldest.IsZero() || r.started.Before(oldest) {
+			oldest = r.started
+		}
+	}
+	if oldest.IsZero() {
+		qp.awaitingSince.Store(nil)
+	} else {
+		qp.awaitingSince.Store(&oldest)
+	}
+	qp.receiptHealthy()
+}
+
+func (qp *QueueProcessor) registerReceipt(cs *v1.ChangeSet) (string, *pendingReceipt) {
 	if cs.Metadata == nil {
 		cs.Metadata = &v1.ChangeMetadata{}
 	}
@@ -90,29 +111,28 @@ func (qp *QueueProcessor) sendWithReceipt(ctx context.Context, cs *v1.ChangeSet,
 		cs.Metadata.MessageId = uuid.NewString()
 	}
 	id := cs.Metadata.MessageId
-	started := time.Now()
-	qp.awaitingSince.Store(&started)
-	qp.receiptHealthy()
-	defer func() { qp.awaitingSince.CompareAndSwap(&started, nil); qp.receiptHealthy() }()
-	receipt := &pendingReceipt{done: make(chan struct{})}
+	receipt := &pendingReceipt{done: make(chan struct{}), started: time.Now()}
 	qp.receiptMu.Lock()
 	if qp.receipts == nil {
 		qp.receipts = make(map[string]*pendingReceipt)
 	}
 	qp.receipts[id] = receipt
+	qp.updateAwaitingSinceLocked()
 	qp.receiptMu.Unlock()
-	defer func() {
-		qp.receiptMu.Lock()
-		if qp.receipts[id] == receipt {
-			delete(qp.receipts, id)
-		}
-		qp.receiptMu.Unlock()
-	}()
-	callCtx, cancel := context.WithTimeout(ctx, changewire.TransferTimeout+30*time.Second)
-	defer cancel()
-	if err := changewire.Send(callCtx, cs, qp.messageLimit(), sender.Send); err != nil {
-		return err
+	return id, receipt
+}
+
+func (qp *QueueProcessor) unregisterReceipt(id string, receipt *pendingReceipt) {
+	qp.receiptMu.Lock()
+	if qp.receipts[id] == receipt {
+		delete(qp.receipts, id)
+		qp.updateAwaitingSinceLocked()
 	}
+	qp.receiptMu.Unlock()
+}
+
+func (qp *QueueProcessor) waitReceipt(callCtx context.Context, id string, receipt *pendingReceipt) error {
+	defer qp.unregisterReceipt(id, receipt)
 	select {
 	case <-receipt.done:
 		if receipt.rejected != "" {
@@ -122,6 +142,17 @@ func (qp *QueueProcessor) sendWithReceipt(ctx context.Context, cs *v1.ChangeSet,
 	case <-callCtx.Done():
 		return status.Errorf(codes.Unavailable, "report persistence receipt not received: %v", callCtx.Err())
 	}
+}
+
+func (qp *QueueProcessor) sendWithReceipt(ctx context.Context, cs *v1.ChangeSet, sender ChangeSetSender) error {
+	id, receipt := qp.registerReceipt(cs)
+	defer qp.unregisterReceipt(id, receipt)
+	callCtx, cancel := context.WithTimeout(ctx, changewire.TransferTimeout+30*time.Second)
+	defer cancel()
+	if err := changewire.Send(callCtx, cs, qp.messageLimit(), sender.Send); err != nil {
+		return err
+	}
+	return qp.waitReceipt(callCtx, id, receipt)
 }
 
 // receiptStallLimit is how long a persistence receipt may be awaited before

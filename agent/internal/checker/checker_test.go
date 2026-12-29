@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -45,9 +46,9 @@ func TestRunAllStopsAtTheFirstFailedCheck(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			disc, versionReads := versionDiscovery(t, tc.version)
-			reviews := 0
+			var reviews atomic.Int32
 			client := &fakeK8sClient{d: disc, a: ssarClient(func(r *authorizationv1.SelfSubjectAccessReview) error {
-				reviews++
+				reviews.Add(1)
 				r.Status.Allowed = tc.allowed
 				return nil
 			}).AuthorizationV1()}
@@ -57,9 +58,9 @@ func TestRunAllStopsAtTheFirstFailedCheck(t *testing.T) {
 			require.ErrorContains(t, err, tc.wantCheck)
 			assert.EqualValues(t, 1, versionReads.Load())
 			if tc.wantReviews {
-				assert.NotZero(t, reviews, "the access reviews ran")
+				assert.NotZero(t, reviews.Load(), "the access reviews ran")
 			} else {
-				assert.Zero(t, reviews, "no access is reviewed after an earlier check failed")
+				assert.Zero(t, reviews.Load(), "no access is reviewed after an earlier check failed")
 			}
 		})
 	}

@@ -43,6 +43,8 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -70,6 +72,19 @@ import (
 // scanner limit once stopped reads with zero progress forever, and
 // a line past the backend's max line size poisons every batch it rides in.
 const maxLineBytes = 64 * 1024
+
+// logPollWorkers bounds concurrent container log reads within one tick so a
+// large cluster finishes within a few RTTs and a single hung pod cannot stall
+// the remaining containers.
+const logPollWorkers = 16
+
+// logReaderPool reuses 64 KiB bufio.Readers across readSince calls instead of
+// allocating a fresh 64 KiB buffer per container per tick.
+var logReaderPool = sync.Pool{
+	New: func() any {
+		return bufio.NewReaderSize(nil, maxLineBytes)
+	},
+}
 
 // watermark marks the last shipped position in one container's log stream.
 // lineAtTS counts lines already shipped with timestamp exactly ts, so two
@@ -256,41 +271,188 @@ type pendingSource struct {
 	first time.Time
 }
 
+// perContainerTimeout bounds one container log read below the tick's
+// collection budget so a hung pod times out promptly without starving the
+// rest of the tick.
+func (s *Service) perContainerTimeout() time.Duration {
+	if s.budgets.collection > 0 {
+		return min(5*time.Second, s.budgets.collection/2)
+	}
+	return 5 * time.Second
+}
+
+// logBudgetPool coordinates the tick's byte budget across concurrent workers
+// without allowing combined in-flight reads to exceed the tick's budget.
+type logBudgetPool struct {
+	mu        sync.Mutex
+	cond      *sync.Cond
+	remaining int64
+	inFlight  int
+	minClaim  int64
+	maxClaim  int64
+	nextIdx   int
+	total     int
+}
+
+func newLogBudgetPool(budget, minClaim, workers, total int) *logBudgetPool {
+	bp := &logBudgetPool{
+		remaining: int64(budget),
+		minClaim:  int64(minClaim),
+		maxClaim:  int64(max(minClaim, budget/max(workers, 1))),
+		total:     total,
+	}
+	bp.cond = sync.NewCond(&bp.mu)
+	return bp
+}
+
+func (bp *logBudgetPool) wakeAll() {
+	bp.mu.Lock()
+	bp.cond.Broadcast()
+	bp.mu.Unlock()
+}
+
+func (bp *logBudgetPool) claim(ctx context.Context) (idx, claim int, ok bool) {
+	bp.mu.Lock()
+	defer bp.mu.Unlock()
+	for bp.nextIdx < bp.total && bp.remaining < bp.minClaim && bp.inFlight > 0 && ctx.Err() == nil {
+		bp.cond.Wait()
+	}
+	if ctx.Err() != nil || bp.nextIdx >= bp.total || bp.remaining < bp.minClaim {
+		return 0, 0, false
+	}
+	idx = bp.nextIdx
+	bp.nextIdx++
+	c := min(bp.remaining, bp.maxClaim)
+	bp.remaining -= c
+	bp.inFlight++
+	return idx, int(c), true
+}
+
+func (bp *logBudgetPool) release(claim, used int) {
+	bp.mu.Lock()
+	bp.remaining += int64(claim - used)
+	bp.inFlight--
+	bp.cond.Broadcast()
+	bp.mu.Unlock()
+}
+
+type sourceReadResult struct {
+	started   bool
+	entries   []*pb.LogEntry
+	nextWM    watermark
+	unread    time.Time
+	err       error
+	budgetCut bool
+}
+
 func (s *Service) collectLogSources(ctx context.Context, sources []logSource, budget int) ([]*pb.LogEntry, map[string]pendingSource, map[string]watermark) {
 	var entries []*pb.LogEntry
 	pending := make(map[string]pendingSource)
 	advanced := make(map[string]watermark)
+	minBudget := s.minReadBudget()
+	if len(sources) == 0 || budget < minBudget || ctx.Err() != nil {
+		return entries, pending, advanced
+	}
+
 	start := sort.Search(len(sources), func(i int) bool { return sources[i].key > s.lastSource })
-	read := false // a read of this tick came before
+	due := make([]logSource, 0, len(sources))
+	wms := make([]watermark, 0, len(sources))
 	for i := range sources {
-		if budget < s.minReadBudget() || ctx.Err() != nil {
-			break
-		}
 		src := sources[(start+i)%len(sources)]
 		if !s.dueForRead(src) {
 			continue
 		}
+		due = append(due, src)
+		wms = append(wms, s.sourceWatermark(src))
+	}
+	if len(due) == 0 {
+		return entries, pending, advanced
+	}
+
+	results := s.pollLogSources(ctx, due, wms, budget, minBudget)
+	for i, src := range due {
+		res := results[i]
+		if !res.started {
+			continue
+		}
 		s.lastSource = src.key
-		wm := s.sourceWatermark(src)
-		newEntries, newWM, used, unread, err := s.readLogs(ctx, src.namespace, src.pod, src.container, wm, budget)
-		budgetCut := read && ctx.Err() != nil
-		read = true
-		if err != nil {
-			s.logReadFailure(src, err, budgetCut)
+		if res.err != nil {
+			s.logReadFailure(src, res.err, res.budgetCut)
 			s.recordFailedRead(src)
 			continue
 		}
-		s.recordRead(src, len(newEntries) > 0 || newWM != wm)
-		s.checkUnread(src, newEntries, unread)
-		budget -= used
-		if len(newEntries) > 0 {
-			entries = append(entries, newEntries...)
-			pending[src.key] = pendingSource{next: newWM, first: entryTime(newEntries[0])}
-		} else if newWM != wm {
-			advanced[src.key] = newWM
+		wm := wms[i]
+		s.recordRead(src, len(res.entries) > 0 || res.nextWM != wm)
+		s.checkUnread(src, res.entries, res.unread)
+		if len(res.entries) > 0 {
+			entries = append(entries, res.entries...)
+			pending[src.key] = pendingSource{next: res.nextWM, first: entryTime(res.entries[0])}
+		} else if res.nextWM != wm {
+			advanced[src.key] = res.nextWM
 		}
 	}
 	return entries, pending, advanced
+}
+
+func (s *Service) pollLogSources(ctx context.Context, due []logSource, wms []watermark, budget, minBudget int) []sourceReadResult {
+	workers := min(logPollWorkers, len(due))
+	bp := newLogBudgetPool(budget, minBudget, workers, len(due))
+	stopWake := context.AfterFunc(ctx, bp.wakeAll)
+	defer stopWake()
+
+	results := make([]sourceReadResult, len(due))
+	var finishedReads atomic.Int64
+	perTimeout := s.perContainerTimeout()
+
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for range workers {
+		go func() {
+			defer wg.Done()
+			background.Recover(s.logger, "logtail", "poll", func() {
+				for {
+					idx, claim, ok := bp.claim(ctx)
+					if !ok {
+						return
+					}
+					s.pollOneSource(ctx, due, wms, idx, claim, perTimeout, bp, &finishedReads, results)
+				}
+			})
+		}()
+	}
+	wg.Wait()
+	return results
+}
+
+func (s *Service) pollOneSource(ctx context.Context, due []logSource, wms []watermark, idx, claim int, perTimeout time.Duration, bp *logBudgetPool, finishedReads *atomic.Int64, results []sourceReadResult) {
+	released := false
+	defer func() {
+		if !released {
+			bp.release(claim, 0)
+		}
+	}()
+	src := due[idx]
+	readCtx := ctx
+	var cancel context.CancelFunc
+	if len(due) > 1 {
+		readCtx, cancel = context.WithTimeout(ctx, perTimeout)
+		defer cancel()
+	}
+	newEntries, newWM, used, unread, err := s.readLogs(readCtx, src.namespace, src.pod, src.container, wms[idx], claim)
+	released = true
+	bp.release(claim, used)
+	budgetCut := err != nil && ctx.Err() != nil && finishedReads.Load() > 0
+	if err == nil || ctx.Err() == nil {
+		finishedReads.Add(1)
+	}
+	results[idx] = sourceReadResult{
+		started:   true,
+		entries:   newEntries,
+		nextWM:    newWM,
+		unread:    unread,
+		err:       err,
+		budgetCut: budgetCut,
+	}
 }
 
 // state returns the state of a container, creating it.
@@ -788,7 +950,12 @@ func (s *Service) readSince(ctx context.Context, ns, pod, container string, wm w
 		return nil, wm, 0, time.Time{}, err
 	}
 	defer stream.Close()
-	reader := bufio.NewReaderSize(stream, maxLineBytes)
+	reader := logReaderPool.Get().(*bufio.Reader)
+	reader.Reset(stream)
+	defer func() {
+		reader.Reset(nil)
+		logReaderPool.Put(reader)
+	}()
 	var entries []*pb.LogEntry
 	var unread time.Time
 	next := wm
