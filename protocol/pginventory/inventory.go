@@ -5,7 +5,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
-	"regexp"
+	"math"
 	"strconv"
 	"strings"
 	"time"
@@ -23,8 +23,6 @@ const ConfirmCapability = "pg-inventory-confirm-v1"
 const PartSize = 500
 const MaxPGs = 1000000
 
-var pgID = regexp.MustCompile(`^([0-9]+)\.[0-9a-f]+$`)
-
 type PG struct {
 	ID      string `json:"pgid"`
 	State   string `json:"state"`
@@ -36,7 +34,114 @@ type PG struct {
 // OSDSet decodes integer OSD IDs without interpreting a null member as osd.0.
 type OSDSet []int
 
+func isJSONSpace(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
 func (s *OSDSet) UnmarshalJSON(data []byte) error {
+	n := len(data)
+	i := 0
+	for i < n && isJSONSpace(data[i]) {
+		i++
+	}
+	if i >= n || data[i] != '[' {
+		goto fallback
+	}
+	i++
+	for i < n && isJSONSpace(data[i]) {
+		i++
+	}
+	if i < n && data[i] == ']' {
+		i++
+		for i < n && isJSONSpace(data[i]) {
+			i++
+		}
+		if i == n {
+			*s = []int{}
+			return nil
+		}
+		goto fallback
+	}
+	{
+		capHint := bytes.Count(data[i:], []byte{','}) + 1
+		if capHint > 64 {
+			capHint = 64
+		}
+		out := make([]int, 0, capHint)
+		for {
+			neg := false
+			if i < n && data[i] == '-' {
+				neg = true
+				i++
+			}
+			if i >= n || data[i] < '0' || data[i] > '9' {
+				goto fallback
+			}
+			var u uint64
+			if data[i] == '0' {
+				i++
+				if i < n && data[i] >= '0' && data[i] <= '9' {
+					goto fallback
+				}
+			} else {
+				const maxBeforeMul = uint64(math.MaxInt) / 10
+				for i < n && data[i] >= '0' && data[i] <= '9' {
+					d := uint64(data[i] - '0')
+					if u > maxBeforeMul {
+						goto fallback
+					}
+					next := u*10 + d
+					if next < u {
+						goto fallback
+					}
+					u = next
+					i++
+				}
+			}
+			var v int
+			if neg {
+				if u > uint64(math.MaxInt)+1 {
+					goto fallback
+				}
+				if u == uint64(math.MaxInt)+1 {
+					v = math.MinInt
+				} else {
+					v = -int(u)
+				}
+			} else {
+				if u > uint64(math.MaxInt) {
+					goto fallback
+				}
+				v = int(u)
+			}
+			out = append(out, v)
+			for i < n && isJSONSpace(data[i]) {
+				i++
+			}
+			if i >= n {
+				goto fallback
+			}
+			if data[i] == ',' {
+				i++
+				for i < n && isJSONSpace(data[i]) {
+					i++
+				}
+				continue
+			}
+			if data[i] == ']' {
+				i++
+				for i < n && isJSONSpace(data[i]) {
+					i++
+				}
+				if i == n {
+					*s = out
+					return nil
+				}
+			}
+			goto fallback
+		}
+	}
+fallback:
 	// An integer array cannot contain the token "null" anywhere. Check the
 	// bytes directly to avoid allocating a temporary pointer per replica.
 	if bytes.Contains(data, []byte("null")) {
@@ -46,11 +151,22 @@ func (s *OSDSet) UnmarshalJSON(data []byte) error {
 }
 
 func (p PG) PoolID() (int64, error) {
-	m := pgID.FindStringSubmatch(p.ID)
-	if m == nil {
+	dot := strings.IndexByte(p.ID, '.')
+	if dot <= 0 || dot >= len(p.ID)-1 {
 		return 0, fmt.Errorf("invalid PG ID")
 	}
-	return strconv.ParseInt(m[1], 10, 64)
+	for i := 0; i < dot; i++ {
+		if p.ID[i] < '0' || p.ID[i] > '9' {
+			return 0, fmt.Errorf("invalid PG ID")
+		}
+	}
+	for i := dot + 1; i < len(p.ID); i++ {
+		c := p.ID[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return 0, fmt.Errorf("invalid PG ID")
+		}
+	}
+	return strconv.ParseInt(p.ID[:dot], 10, 64)
 }
 
 type Part struct {
@@ -83,15 +199,15 @@ func (p Part) Validate() error {
 	if len(p.PGs) != expected {
 		return fmt.Errorf("incomplete PG part")
 	}
-	seen := map[string]bool{}
+	seen := make(map[string]struct{}, len(p.PGs))
 	for _, pg := range p.PGs {
 		if _, err := pg.PoolID(); err != nil {
 			return err
 		}
-		if seen[pg.ID] || pg.State == "" || len(pg.State) > 512 || len(pg.Acting) > 64 || len(pg.Up) > 64 || pg.Acting == nil || pg.Up == nil {
+		if _, dup := seen[pg.ID]; dup || pg.State == "" || len(pg.State) > 512 || len(pg.Acting) > 64 || len(pg.Up) > 64 || pg.Acting == nil || pg.Up == nil {
 			return fmt.Errorf("invalid or duplicate PG")
 		}
-		seen[pg.ID] = true
+		seen[pg.ID] = struct{}{}
 	}
 	return nil
 }

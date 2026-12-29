@@ -1,11 +1,14 @@
 package pginventory
 
 import (
-	"github.com/google/uuid"
-	"github.com/stretchr/testify/require"
+	"encoding/json"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/google/uuid"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestObservationRejectsInvalidIdentityBoundsAndPGMembership(t *testing.T) {
@@ -69,4 +72,63 @@ func TestConfirmationNamesAGenerationAndCarriesNoPGs(t *testing.T) {
 	p := ok()
 	p.Confirm = false
 	require.Error(t, p.Validate())
+}
+
+func TestPGPoolIDDirectParsing(t *testing.T) {
+	valid := map[string]int64{
+		"0.0":                    0,
+		"1.a":                    1,
+		"01.0f":                  1,
+		"42.deadbeef0123456789":  42,
+		"9223372036854775807.ff": 9223372036854775807,
+	}
+	for id, want := range valid {
+		got, err := (PG{ID: id}).PoolID()
+		require.NoError(t, err, id)
+		assert.Equal(t, want, got, id)
+	}
+	invalid := []string{
+		"", ".", "1", "1.", ".a", "1.A", "1.g", "-1.a", "+1.a",
+		"1.a.b", "1.a\n", " 1.a", "1.a ", "abc.1", "9223372036854775808.0",
+	}
+	for _, id := range invalid {
+		_, err := (PG{ID: id}).PoolID()
+		require.Error(t, err, "expected invalid PG ID %q to fail", id)
+	}
+}
+
+func TestOSDSetUnmarshalJSONEdgeCases(t *testing.T) {
+	valid := map[string]OSDSet{
+		"[]":                        {},
+		" [ ] ":                     {},
+		"[0]":                       {0},
+		"[-0]":                      {0},
+		"[0,1,2]":                   {0, 1, 2},
+		"[-1, 0, 2147483647]":       {-1, 0, 2147483647},
+		"[\t10,\n20,\r\n30 ]":       {10, 20, 30},
+		"[-9223372036854775808, 0]": {-9223372036854775808, 0},
+		"[9223372036854775807]":     {9223372036854775807},
+	}
+	for raw, want := range valid {
+		var got OSDSet
+		require.NoError(t, json.Unmarshal([]byte(raw), &got), raw)
+		require.NotNil(t, got, "valid empty or populated array must be non-nil for %s", raw)
+		assert.Equal(t, want, got, raw)
+	}
+
+	nullCases := []string{"null", " null ", "[null]", "[0, null, 2]", "[0,null]"}
+	for _, raw := range nullCases {
+		var got OSDSet
+		err := json.Unmarshal([]byte(raw), &got)
+		require.ErrorContains(t, err, "null OSD in PG membership", raw)
+	}
+
+	invalidCases := []string{
+		"[01]", "[-01]", "[+1]", "[1,]", "[,1]", "[1.5]", "[1e2]", `["1"]`,
+		"{}", `"[]"`, "[1]x", "[99999999999999999999999999]", "[-99999999999999999999999999]",
+	}
+	for _, raw := range invalidCases {
+		var got OSDSet
+		require.Error(t, json.Unmarshal([]byte(raw), &got), "expected invalid OSDSet %s to fail", raw)
+	}
 }
