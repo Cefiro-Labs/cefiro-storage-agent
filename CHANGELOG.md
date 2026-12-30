@@ -6,6 +6,20 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [1.2.1] - 2026-12-30
+
+**Cefiro Storage Agent 1.2.1 delivers inventory changes faster over high-latency connections and collects logs and node metrics in parallel.**
+
+### Reporting and collection
+
+- The agent can send several batches of changes while it waits for acknowledgements. It waits for earlier batches to be acknowledged before marking a full scan complete.
+- Startup permission checks, log collection and node filesystem queries now run with bounded concurrency. A slow source holds up fewer other sources.
+- The agent processes Kubernetes events and Ceph status reports with less overhead. When a telemetry destination is unavailable, the agent spends less time managing the queue of pending exports.
+
+### Good to know when updating
+
+- Upgrade Cefiro Storage Platform to 1.2.2 first, then update the agent in each cluster. Existing installations keep their current agent until you roll out the new version.
+
 ## [1.2.0] - 2026-12-28
 
 **The agent reconnects sooner after an outage and does much less work in clusters that create and delete snapshots constantly.**
@@ -68,7 +82,8 @@ The first release of Cefiro Storage Agent. It replaces the releases published as
 - **Runtime-only image:** It runs as the fixed user `65532` and ships no account tools.
 - **Signed artifacts:** The image and the chart are signed with Cosign. The image carries an SBOM and provenance.
 
-[Unreleased]: https://github.com/Cefiro-Labs/cefiro-storage-agent/compare/v1.2.0...HEAD
+[Unreleased]: https://github.com/Cefiro-Labs/cefiro-storage-agent/compare/v1.2.1...HEAD
+[1.2.1]: https://github.com/Cefiro-Labs/cefiro-storage-agent/compare/v1.2.0...v1.2.1
 [1.2.0]: https://github.com/Cefiro-Labs/cefiro-storage-agent/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/Cefiro-Labs/cefiro-storage-agent/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/Cefiro-Labs/cefiro-storage-agent/releases/tag/v1.0.0
